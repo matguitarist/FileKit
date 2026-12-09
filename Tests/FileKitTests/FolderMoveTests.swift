@@ -149,6 +149,46 @@ import Testing
         #expect(try fm.contentsOfDirectory(atPath: target.path) == ["App"])
     }
 
+    /// A move stopped partway (a Stop button) throws CancellationError and leaves the old folder as it was, with
+    /// nothing at the destination: while copying to another disk, and between renames on one disk.
+    @Test(arguments: [false, true])
+    func aStoppedMoveLeavesTheOldFolderAsItWas(copying: Bool) throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let data = try makeData(s)
+        let before = FolderMove.listFiles(in: data)
+        let target = try s.folder("External")
+        var asked = 0
+        #expect(throws: CancellationError.self) {
+            try FolderMove.move(data, into: target, keeping: Self.database, alwaysCopy: copying,
+                                stop: { asked += 1; return asked > 2 }, progress: nil)
+        }
+        #expect(asked > 2)
+        #expect(FolderMove.listFiles(in: data) == before)
+        #expect(try fm.contentsOfDirectory(atPath: target.path).isEmpty)
+    }
+
+    /// Stopped before anything happens: nothing is touched. Never stopped: the move with a stop flag is the usual one.
+    @Test func aMoveWithAStopFlagMovesWhenNotStopped() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let data = try makeData(s)
+        let before = FolderMove.listFiles(in: data)
+        #expect(throws: CancellationError.self) {
+            try FolderMove.move(data, into: try s.folder("External"), keeping: Self.database, stop: { true })
+        }
+        #expect(FolderMove.listFiles(in: data) == before)
+        let seen = OSAllocatedUnfairLock(initialState: Int64(0))
+        let moved = try FolderMove.moveReporting(data, into: s.url("External"), keeping: Self.database, stop: { false }) { done, _ in
+            seen.withLock { $0 = done }
+        }
+        #expect(FolderMove.listFiles(in: moved.destination) == before.filter { !Self.database.contains($0.path) })
+        #expect(seen.withLock { $0 } == 5_007)
+        // The calls without a stop flag still read the same, trailing progress closure included.
+        let back = try FolderMove.move(moved.destination, into: s.root, keeping: Self.database) { _, _ in }
+        #expect(back.path == data.path)
+    }
+
     /// A file that can't be read stops the copy; nothing is left at the destination.
     @Test func aFailedCopyLeavesTheOldFolderIntact() throws {
         let s = try Scratch()

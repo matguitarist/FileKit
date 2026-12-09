@@ -14,7 +14,8 @@ Shared rules for how every project is laid out and named:
   - `FolderSize`: `allocated(of:)`, `logical(of:)`, `measure` (async), `summary(of:)` (sync); hard links once,
     links not followed, `Options` (excluding, skipping, staysOnVolume, countsEveryLink), `otherAppsData`.
   - `FolderMove`: `move(_:into:keeping:progress:)` (rename on one disk; copy, check, delete across disks),
-    `moveReporting` (`Moved.leftBehind`: old items that couldn't be deleted),
+    `moveReporting` (`Moved.leftBehind`: old items that couldn't be deleted), both also with `stop:` (untyped throws:
+    `CancellationError` before the copy is put in place, else `Failure`),
     `databaseFiles`, `listFiles`, `size(of:excluding:)`.
   - `FileClone`: `clone(_:to:fallback:)`, `copy(_:to:stop:copied:)` (progress and stop within a big file through
     copyfile's status callback, `progressStep`), `sameVolume`.

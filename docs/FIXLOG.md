@@ -1,5 +1,16 @@
 # Fix log
 
+## 2026-12-09 A data-folder move to another disk couldn't be stopped
+
+Symptom: moving a data folder of many gigabytes to another disk ran to the end once started; an app's Stop button had
+nothing to call, and quitting meant a staging folder left half full beside the destination.
+Cause: `FolderMove.move` passed `stop: { false }` to `FileClone.copy` and took no stop flag of its own.
+Fix: `FolderMove.move(_:into:keeping:stop:progress:)` and `moveReporting(...stop:...)` ask `stop` between renames
+(undoing them), while copying (within big files) and before the copy is put in place, then throw `CancellationError`
+with the old folder as it was and the staging folder removed. The calls without `stop` are unchanged.
+Rule: Every long operation that takes a stop flag internally takes one from its caller too, and passes it down;
+never hard-code `{ false }` below a public API.
+
 ## 2026-12-09 Stopping a copy waited for a big file to finish
 
 Symptom: `FileClone.copy` of a folder with a file of several gigabytes to another disk showed no progress while that

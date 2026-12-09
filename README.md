@@ -66,6 +66,23 @@ let moved = try await Task.detached {
 }.value
 ```
 
+To let the person stop a long move, pass a stop flag (`move(_:into:keeping:stop:progress:)`, `moveReporting(...stop:...)`):
+
+```swift
+do {
+    let moved = try FolderMove.moveReporting(DataFolder.url, into: chosenParent, keeping: keeping,
+                                             stop: { stopFlag.isSet }) { done, total in /* progress */ }
+} catch is CancellationError {
+    // stopped: the old folder is as it was, nothing is left at the new place
+} catch let failure as FolderMove.Failure {
+    // word it in the app's languages
+}
+```
+
+It is asked between renames, while copying (within big files too) and once more before the checked copy is put in place;
+after that the move finishes. These two throw `CancellationError` or `FolderMove.Failure`; the calls without `stop`
+never stop and still throw only `FolderMove.Failure`.
+
 `FolderMove.moveReporting` does the same and returns `Moved`: `destination`, and `leftBehind`, the old items it couldn't
 delete once the copy was in place and checked (the data is safe; a stale copy still takes space there).
 

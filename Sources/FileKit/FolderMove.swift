@@ -68,31 +68,61 @@ public enum FolderMove {
         try move(source, into: parent, keeping: keeping, alwaysCopy: false, progress: progress)
     }
 
+    /// `move(_:into:keeping:progress:)` with a stop flag, asked on this thread between renames, while copying (within
+    /// big files too) and before the copy is put in place, such as `{ Task.isCancelled }` or a Stop button's flag.
+    /// Stopped, it throws `CancellationError` and the old folder is as it was, with nothing left at the destination;
+    /// once the checked copy is put in place the move finishes. Other failures throw `Failure`.
+    @discardableResult
+    public static func move(_ source: URL, into parent: URL, keeping: Set<String> = [], stop: () -> Bool,
+                            progress: (@Sendable (Int64, Int64) -> Void)? = nil) throws -> URL {
+        try move(source, into: parent, keeping: keeping, alwaysCopy: false, stop: stop, progress: progress).destination
+    }
+
+    /// `moveReporting(_:into:keeping:progress:)` with a stop flag, as `move(_:into:keeping:stop:progress:)`.
+    public static func moveReporting(_ source: URL, into parent: URL, keeping: Set<String> = [], stop: () -> Bool,
+                                     progress: (@Sendable (Int64, Int64) -> Void)? = nil) throws -> Moved {
+        try move(source, into: parent, keeping: keeping, alwaysCopy: false, stop: stop, progress: progress)
+    }
+
     /// `alwaysCopy` takes the other-disk path on one disk, for tests.
     static func move(_ source: URL, into parent: URL, keeping: Set<String>, alwaysCopy: Bool,
                      progress: (@Sendable (Int64, Int64) -> Void)?) throws(Failure) -> Moved {
+        do {
+            return try move(source, into: parent, keeping: keeping, alwaysCopy: alwaysCopy, stop: { false }, progress: progress)
+        } catch let failure as Failure {
+            throw failure
+        } catch {
+            // Never stopped, so only a Failure comes out; this keeps the typed throw honest.
+            throw .copyFailed(error.localizedDescription)
+        }
+    }
+
+    /// Throws `Failure`, or `CancellationError` when `stop` says so before the copy is put in place.
+    static func move(_ source: URL, into parent: URL, keeping: Set<String>, alwaysCopy: Bool, stop: () -> Bool,
+                     progress: (@Sendable (Int64, Int64) -> Void)?) throws -> Moved {
         let fm = FileManager.default
         let source = source.standardizedFileURL.resolvingSymlinksInPath()
         let parent = parent.standardizedFileURL.resolvingSymlinksInPath()
         let destination = parent.appending(path: source.lastPathComponent, directoryHint: .isDirectory)
-        if parent.path == source.path || parent.path.hasPrefix(source.path + "/") { throw .insideItself }
+        if parent.path == source.path || parent.path.hasPrefix(source.path + "/") { throw Failure.insideItself }
         if destination.path == source.path { return Moved(destination: source) }
 
         // A folder that can't be listed is not an empty one: moving "nothing" would report success and leave the data.
         let listed: [String]
-        do { listed = try fm.contentsOfDirectory(atPath: source.path) } catch { throw .copyFailed(error.localizedDescription) }
+        do { listed = try fm.contentsOfDirectory(atPath: source.path) } catch { throw Failure.copyFailed(error.localizedDescription) }
         let items = listed.filter { !keeping.contains($0) }.sorted()
         var isFolder: ObjCBool = false
         if fm.fileExists(atPath: destination.path, isDirectory: &isFolder) || FileClone.isLink(destination) {
-            guard isFolder.boolValue, !FileClone.isLink(destination) else { throw .destinationExists(source.lastPathComponent) }
+            guard isFolder.boolValue, !FileClone.isLink(destination) else { throw Failure.destinationExists(source.lastPathComponent) }
             if let clash = items.first(where: { fm.fileExists(atPath: destination.appending(path: $0).path)
                                                 || FileClone.isLink(destination.appending(path: $0)) }) {
-                throw .destinationExists(source.lastPathComponent + "/" + clash)
+                throw Failure.destinationExists(source.lastPathComponent + "/" + clash)
             }
         }
 
         let files = listFiles(in: source, excluding: keeping)
         let total = files.reduce(Int64(0)) { $0 + $1.size }
+        if stop() { throw CancellationError() }
         progress?(0, total)
 
         // Same disk: a rename is instant. Undo the renames done so far if one fails.
@@ -100,10 +130,11 @@ public enum FolderMove {
             let made = !fm.fileExists(atPath: destination.path)
             do {
                 try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-                try rename(items, from: source, to: destination)
+                try rename(items, from: source, to: destination, stop: stop)
             } catch {
                 if made { removeIfEmpty(destination) }
-                throw .copyFailed(error.localizedDescription)
+                if error is CancellationError { throw error }
+                throw Failure.copyFailed(error.localizedDescription)
             }
             removeIfEmpty(source)
             progress?(total, total)
@@ -114,7 +145,7 @@ public enum FolderMove {
                                                          .volumeAvailableCapacityKey])
         let available = availableSpace(important: space?.volumeAvailableCapacityForImportantUsage,
                                        plain: space?.volumeAvailableCapacity)
-        if available < total { throw .notEnoughSpace(needed: total, available: available) }
+        if available < total { throw Failure.notEnoughSpace(needed: total, available: available) }
 
         // A name of our own, so nothing the person keeps there is ever replaced.
         let staging = parent.appending(path: ".\(source.lastPathComponent)-moving-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -122,31 +153,38 @@ public enum FolderMove {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
             var done: Int64 = 0
             for item in items {
-                try FileClone.copy(source.appending(path: item), to: staging.appending(path: item), stop: { false }) { size in
+                try FileClone.copy(source.appending(path: item), to: staging.appending(path: item), stop: stop) { size in
                     done += size
                     progress?(done, total)
                 }
             }
+            if stop() { throw CancellationError() }
         } catch {
             try? fm.removeItem(at: staging)
-            throw .copyFailed(error.localizedDescription)
+            if error is CancellationError { throw error }
+            throw Failure.copyFailed(error.localizedDescription)
         }
         let copied = Dictionary(listFiles(in: staging).map { ($0.path, $0) }) { first, _ in first }
         for file in files where copied[file.path] != file {
             try? fm.removeItem(at: staging)
-            throw .verifyFailed(file.path)
+            throw Failure.verifyFailed(file.path)
+        }
+        // The last moment to stop: from here the checked copy is put in place and the move finishes.
+        if stop() {
+            try? fm.removeItem(at: staging)
+            throw CancellationError()
         }
         do {
             if fm.fileExists(atPath: destination.path) {
                 // Into the existing folder: the staging folder is on the same disk, so these are renames.
-                try rename(items, from: staging, to: destination)
+                try rename(items, from: staging, to: destination, stop: { false })
                 try? fm.removeItem(at: staging)
             } else {
                 try fm.moveItem(at: staging, to: destination)
             }
         } catch {
             try? fm.removeItem(at: staging)
-            throw .copyFailed(error.localizedDescription)
+            throw Failure.copyFailed(error.localizedDescription)
         }
         // The data is in place and checked; an old item that won't go is reported, not hidden.
         var leftBehind: [String] = []
@@ -208,13 +246,15 @@ public enum FolderMove {
         return .max
     }
 
-    /// Renames each item from `from` into `to`. When one fails, those already renamed go back, last first, and the
-    /// error is thrown: `from` is as it was (on one disk the old folder, on another the staging folder, removed after).
-    private static func rename(_ items: [String], from: URL, to: URL) throws {
+    /// Renames each item from `from` into `to`. When one fails or `stop` says so, those already renamed go back, last
+    /// first, and the error is thrown: `from` is as it was (on one disk the old folder, on another the staging folder,
+    /// removed after).
+    private static func rename(_ items: [String], from: URL, to: URL, stop: () -> Bool) throws {
         let fm = FileManager.default
         var moved: [String] = []
         do {
             for item in items {
+                if stop() { throw CancellationError() }
                 try fm.moveItem(at: from.appending(path: item), to: to.appending(path: item))
                 moved.append(item)
             }
