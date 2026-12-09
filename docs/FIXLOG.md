@@ -1,5 +1,17 @@
 # Fix log
 
+## 2026-12-09 Stopping a copy waited for a big file to finish
+
+Symptom: `FileClone.copy` of a folder with a file of several gigabytes to another disk showed no progress while that
+file was copied, and a stop asked for then only took effect once the whole file was written.
+Cause: `stop` was asked and `copied` called only between files; `copyfile` copied each file in one call with no way
+in.
+Fix: `FileClone.copy` passes a `copyfile_state_t` with `COPYFILE_STATE_STATUS_CB`: on `COPYFILE_PROGRESS` it reports
+the bytes written in pieces of at least `progressStep` and returns `COPYFILE_QUIT` when `stop` says so, which throws
+`CancellationError` and removes the half-written file.
+Rule: A long system call that has a progress or status callback gets one: report progress and check the stop flag
+inside it, not only between calls.
+
 ## 2026-12-09 A locked Keychain read as "no secret"
 
 Symptom: `Keychain.data(for:)` and `string(for:)` returned nil while the Keychain was locked

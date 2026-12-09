@@ -90,6 +90,10 @@ case .copied: break                       // only with fallback: .copy
 try FileClone.copy(source, to: target, stop: { flag.isCancelled }, copied: { bytes in done += bytes })
 ```
 
+`copied` gets bytes as they land: a cloned or small file's size at once, and a big file copied to another disk in pieces
+of at least `FileClone.progressStep` (1 MiB) as they're written; add them up. `stop` is asked between files and while a
+big file is being written, so a stop button doesn't wait for a large file to finish.
+
 The target must not exist yet (`.targetExists`); its folder is made. A copy that fails or stops removes what it made.
 `FileClone.Failure` reads well in a log: `"\(error)"` gives "Can't clone: Cross-device link", and `reason` the system's
 words alone ("Cross-device link"); word it for people in the app's own languages from the case.

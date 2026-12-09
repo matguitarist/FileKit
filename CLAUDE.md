@@ -16,7 +16,8 @@ Shared rules for how every project is laid out and named:
   - `FolderMove`: `move(_:into:keeping:progress:)` (rename on one disk; copy, check, delete across disks),
     `moveReporting` (`Moved.leftBehind`: old items that couldn't be deleted),
     `databaseFiles`, `listFiles`, `size(of:excluding:)`.
-  - `FileClone`: `clone(_:to:fallback:)`, `copy(_:to:stop:copied:)`, `sameVolume`.
+  - `FileClone`: `clone(_:to:fallback:)`, `copy(_:to:stop:copied:)` (progress and stop within a big file through
+    copyfile's status callback, `progressStep`), `sameVolume`.
   - `JSONFile<Value>`: `load`, `load(or:)`, `save`, `remove`, damaged or unreadable files set aside (`Damaged.cause`).
   - `DebouncedSaver<Value>`: `schedule`, `flush`, `finish` (sync, at quit), `takePending`, `cancel`, `maxWait`, `write:`.
   - `Keychain`: `string`/`data(for:)` (nil also when locked), `readString`/`readData(for:)` (throw `Failure`,

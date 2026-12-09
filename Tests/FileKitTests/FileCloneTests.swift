@@ -66,6 +66,39 @@ import Testing
         #expect(FolderMove.listFiles(in: s.url("src")).count == 20)
     }
 
+    /// A big file that can't be cloned (another disk) reports its bytes as they're copied and stops partway when
+    /// asked, leaving nothing behind; the pieces add up to its size.
+    @Test func aBigFileReportsProgressAndStopsWithinTheFile() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let size = 24 << 20
+        try s.file("src/big.bin", bytes: size)
+        var pieces: [Int64] = []
+        try FileClone.copy(s.url("src"), to: s.url("dst"), cloning: false, stop: { false }, copied: { pieces.append($0) })
+        #expect(pieces.count > 2)
+        #expect(pieces.reduce(0, +) == Int64(size))
+        #expect(try Data(contentsOf: s.url("dst/big.bin")).count == size)
+
+        var asked = 0
+        var done: Int64 = 0
+        #expect(throws: CancellationError.self) {
+            try FileClone.copy(s.url("src/big.bin"), to: s.url("stopped.bin"), cloning: false,
+                               stop: { asked += 1; return asked > 3 }, copied: { done += $0 })
+        }
+        #expect(done < Int64(size))
+        #expect(!FileManager.default.fileExists(atPath: s.url("stopped.bin").path))
+    }
+
+    /// A clone lands whole: one report with the file's size.
+    @Test func aClonedFileReportsItsSizeOnce() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        try s.file("src/big.bin", bytes: 3 << 20)
+        var pieces: [Int64] = []
+        try FileClone.copy(s.url("src"), to: s.url("dst"), copied: { pieces.append($0) })
+        #expect(pieces == [3 << 20])
+    }
+
     @Test func aFailedCopyLeavesNothingBehind() throws {
         let s = try Scratch()
         defer { s.clean() }

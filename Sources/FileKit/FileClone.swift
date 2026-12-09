@@ -60,16 +60,31 @@ public enum FileClone {
     }
 
     /// Copies a file, link or folder to `target`, which must not exist yet. Each file is cloned where the disk can,
-    /// links stay links, and permissions, extended attributes and tags come along. `copied` gets each file's size
-    /// as it lands. Stops with `CancellationError` between files when `stop` says so (by default, when the current
-    /// task is cancelled). On any failure, what was copied so far is removed; something that appeared at the target
-    /// meanwhile, before this copy made it, is someone else's and stays.
+    /// links stay links, and permissions, extended attributes and tags come along. `copied` gets bytes as they land:
+    /// a cloned or small file's size at once, a big file being copied in pieces of at least `progressStep` as they're
+    /// written; the pieces add up to the file's size. Stops with `CancellationError` when `stop` says so (by default,
+    /// when the current task is cancelled), between files and within a file being copied. On any failure, what was
+    /// copied so far is removed; something that appeared at the target meanwhile, before this copy made it, is someone
+    /// else's and stays.
     public static func copy(_ source: URL, to target: URL, stop: () -> Bool = { Task.isCancelled },
                             copied: (Int64) -> Void = { _ in }) throws {
+        try copy(source, to: target, cloning: true, stop: stop, copied: copied)
+    }
+
+    /// The smallest piece of a big file `copy` reports to `copied` (the last piece of a file may be smaller).
+    public static let progressStep: Int64 = 1 << 20
+
+    /// `cloning` false copies the bytes even where a clone could be made, for tests.
+    static func copy(_ source: URL, to target: URL, cloning: Bool, stop: () -> Bool, copied: (Int64) -> Void) throws {
         if FileManager.default.fileExists(atPath: target.path) || isLink(target) { throw Failure.targetExists(target.path) }
         var made = false
         do {
-            try copyTree(source, to: target, stop: stop, copied: copied, made: &made)
+            try withoutActuallyEscaping(stop) { stop in
+                try withoutActuallyEscaping(copied) { copied in
+                    let watch = Watch(stop: stop, copied: copied)
+                    try copyTree(source, to: target, cloning: cloning, watch: watch, made: &made)
+                }
+            }
         } catch {
             if made { try? FileManager.default.removeItem(at: target) }
             throw error
@@ -93,31 +108,74 @@ public enum FileClone {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
     }
 
+    /// The stop flag and the progress of one `copy`, reached from copyfile's status callback.
+    private final class Watch {
+        let stop: () -> Bool
+        let copied: (Int64) -> Void
+        /// Bytes of the current file already reported.
+        var reported: Int64 = 0
+        var stopped = false
+
+        init(stop: @escaping () -> Bool, copied: @escaping (Int64) -> Void) {
+            self.stop = stop
+            self.copied = copied
+        }
+    }
+
     /// `made` turns true once `target` was created here, so a failure removes only what this copy made.
-    private static func copyTree(_ source: URL, to target: URL, stop: () -> Bool, copied: (Int64) -> Void,
-                                 made: inout Bool) throws {
-        if stop() { throw CancellationError() }
+    private static func copyTree(_ source: URL, to target: URL, cloning: Bool, watch: Watch, made: inout Bool) throws {
+        if watch.stop() { throw CancellationError() }
         let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
         if values.isDirectory == true, values.isSymbolicLink != true {
             try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
             made = true
             let children = try FileManager.default.contentsOfDirectory(atPath: source.path).sorted()
             for name in children {
-                try copyTree(source.appending(path: name), to: target.appending(path: name), stop: stop, copied: copied,
+                try copyTree(source.appending(path: name), to: target.appending(path: name), cloning: cloning, watch: watch,
                              made: &made)
             }
             // Permissions, extended attributes and tags, once the folder is full.
             _ = copyfile(source.path, target.path, nil, copyfile_flags_t(COPYFILE_METADATA))
         } else {
-            let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
-            guard copyfile(source.path, target.path, nil, flags) == 0 else {
+            let flags = copyfile_flags_t(COPYFILE_ALL | (cloning ? COPYFILE_CLONE : 0) | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
+            watch.reported = 0
+            watch.stopped = false
+            // The status callback reports bytes as they're written and can stop partway; a clone lands whole.
+            let state = copyfile_state_alloc()
+            defer { copyfile_state_free(state) }
+            let callback: copyfile_callback_t = { what, stage, state, _, _, context in
+                guard what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS, let context else { return COPYFILE_CONTINUE }
+                let watch = Unmanaged<Watch>.fromOpaque(context).takeUnretainedValue()
+                if watch.stop() {
+                    watch.stopped = true
+                    return COPYFILE_QUIT
+                }
+                var written: off_t = 0
+                if copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &written) == 0,
+                   Int64(written) - watch.reported >= FileClone.progressStep {
+                    watch.copied(Int64(written) - watch.reported)
+                    watch.reported = Int64(written)
+                }
+                return COPYFILE_CONTINUE
+            }
+            let result = withExtendedLifetime(watch) {
+                _ = copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(callback, to: UnsafeRawPointer.self))
+                _ = copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), Unmanaged.passUnretained(watch).toOpaque())
+                return copyfile(source.path, target.path, state, flags)
+            }
+            guard result == 0 else {
                 let reason = errno
                 // COPYFILE_EXCL: unless the target was already there, a half-written one is this copy's.
                 if reason != EEXIST { made = true }
+                if watch.stopped { throw CancellationError() }
                 throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
             }
             made = true
-            if values.isSymbolicLink != true { copied(Int64(values.fileSize ?? 0)) }
+            let size = Int64(values.fileSize ?? 0)
+            // Every file is reported (an empty one as 0), with what the pieces didn't cover yet.
+            if values.isSymbolicLink != true, size > watch.reported || watch.reported == 0 {
+                watch.copied(max(size - watch.reported, 0))
+            }
         }
     }
 }
