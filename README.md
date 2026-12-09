@@ -117,7 +117,8 @@ At quit, or before reading the file again from synchronous code, call `finish()`
 drops older saves that haven't started, and saves the newest value not yet saved, so an older save can never land after
 the final one. With a `JSONFile` or a synchronous `write:` closure (`DebouncedSaver(write: { try defaults.set(...) })`)
 it writes on the calling thread; with an async `save` it waits for it. Past `timeout` (10 s by default) with a save
-still running, it throws `StillSaving` and writes nothing, and the value waits again. `takePending()` still hands the
+still running, it throws `StillSaving` and the value waits again (with an async `save`, the one `finish` started may
+still land later). A save that fails in `finish` throws its error and the value waits again too. `takePending()` still hands the
 value back, but a save already running could then land after the one the app makes with it.
 
 ## Keychain

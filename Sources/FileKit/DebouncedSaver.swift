@@ -100,7 +100,7 @@ public final class DebouncedSaver<Value: Sendable> {
     /// are dropped, so none can land after this one. With a `write` (or a `JSONFile`) the value is written on this
     /// thread; with an async `save`, it runs off it while this thread waits. Waits at most `timeout` for a save
     /// still running: past it, throws `StillSaving` and the value waits again (an async save it started may still
-    /// land). Throws the save's own error too.
+    /// land). Throws the save's own error too, and the value waits again.
     public func finish(timeout: Duration = .seconds(10)) throws {
         let deadline = Date.now.addingTimeInterval(timeout.seconds)
         var value = takePending()
@@ -116,7 +116,10 @@ public final class DebouncedSaver<Value: Sendable> {
         }
         latest = nil
         if let write {
-            try write(value)
+            do { try write(value) } catch {
+                pending = value
+                throw error
+            }
             return
         }
         let outcome = SaveOutcome()
@@ -131,7 +134,10 @@ public final class DebouncedSaver<Value: Sendable> {
             pending = value
             throw StillSaving()
         }
-        if let error = outcome.error { throw error }
+        if let error = outcome.error {
+            pending = value
+            throw error
+        }
     }
 
     /// The waiting value, taken so it won't be saved here. At quit, prefer `finish()`: a save already running could
