@@ -1,5 +1,14 @@
 # Fix log
 
+## 2026-12-09 A failed copy could remove a folder it didn't make
+
+Symptom: when something appeared at the target between `FileClone.copy`'s check and its first write (another
+process, a second copy), the copy failed with "File exists" and then removed that folder with everything in it.
+Cause: the cleanup after a failure removed `target` whatever made it.
+Fix: `FileClone.copy` tracks whether it created the target (`made`) and removes it only then.
+Rule: Cleanup after a failure removes only what this run created, tracked as it creates it, never "whatever is at the
+path now".
+
 ## 2026-12-09 Moving a data folder that couldn't be read "succeeded" with nothing moved
 
 Symptom: `FolderMove.move` on a data folder without read permission, or one already gone, returned the new location

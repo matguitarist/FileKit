@@ -76,6 +76,21 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: s.url("dst").path))
     }
 
+    /// Something that lands at the target after the check is someone else's: a failed copy leaves it alone.
+    @Test func aFolderThatAppearsAtTheTargetDuringACopyIsKept() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        try s.file("src/a.txt")
+        var first = true
+        #expect(throws: (any Error).self) {
+            try FileClone.copy(s.url("src"), to: s.url("dst"), stop: {
+                if first { first = false; _ = try? s.file("dst/theirs.txt", bytes: 3) }
+                return false
+            })
+        }
+        #expect(FileManager.default.fileExists(atPath: s.url("dst/theirs.txt").path))
+    }
+
     @Test func aMissingSourceThrows() throws {
         let s = try Scratch()
         defer { s.clean() }

@@ -62,14 +62,16 @@ public enum FileClone {
     /// Copies a file, link or folder to `target`, which must not exist yet. Each file is cloned where the disk can,
     /// links stay links, and permissions, extended attributes and tags come along. `copied` gets each file's size
     /// as it lands. Stops with `CancellationError` between files when `stop` says so (by default, when the current
-    /// task is cancelled). On any failure, what was copied so far is removed.
+    /// task is cancelled). On any failure, what was copied so far is removed; something that appeared at the target
+    /// meanwhile, before this copy made it, is someone else's and stays.
     public static func copy(_ source: URL, to target: URL, stop: () -> Bool = { Task.isCancelled },
                             copied: (Int64) -> Void = { _ in }) throws {
         if FileManager.default.fileExists(atPath: target.path) || isLink(target) { throw Failure.targetExists(target.path) }
+        var made = false
         do {
-            try copyTree(source, to: target, stop: stop, copied: copied)
+            try copyTree(source, to: target, stop: stop, copied: copied, made: &made)
         } catch {
-            try? FileManager.default.removeItem(at: target)
+            if made { try? FileManager.default.removeItem(at: target) }
             throw error
         }
     }
@@ -91,22 +93,30 @@ public enum FileClone {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
     }
 
-    private static func copyTree(_ source: URL, to target: URL, stop: () -> Bool, copied: (Int64) -> Void) throws {
+    /// `made` turns true once `target` was created here, so a failure removes only what this copy made.
+    private static func copyTree(_ source: URL, to target: URL, stop: () -> Bool, copied: (Int64) -> Void,
+                                 made: inout Bool) throws {
         if stop() { throw CancellationError() }
         let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
         if values.isDirectory == true, values.isSymbolicLink != true {
             try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            made = true
             let children = try FileManager.default.contentsOfDirectory(atPath: source.path).sorted()
             for name in children {
-                try copyTree(source.appending(path: name), to: target.appending(path: name), stop: stop, copied: copied)
+                try copyTree(source.appending(path: name), to: target.appending(path: name), stop: stop, copied: copied,
+                             made: &made)
             }
             // Permissions, extended attributes and tags, once the folder is full.
             _ = copyfile(source.path, target.path, nil, copyfile_flags_t(COPYFILE_METADATA))
         } else {
             let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
             guard copyfile(source.path, target.path, nil, flags) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                let reason = errno
+                // COPYFILE_EXCL: unless the target was already there, a half-written one is this copy's.
+                if reason != EEXIST { made = true }
+                throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
             }
+            made = true
             if values.isSymbolicLink != true { copied(Int64(values.fileSize ?? 0)) }
         }
     }
