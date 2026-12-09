@@ -134,6 +134,8 @@ try saver.finish()                          // at quit, synchronously: waits for
 
 `setAsideDamaged` renames a file that can't be read (as the value, or at all) to "library (damaged <date>).json", so the next save can't erase
 what the person had. Other date styles: `.foundation` (what a plain `JSONEncoder()` writes), `.secondsSince1970`.
+Saves and loads share one encoder and decoder per style across every `JSONFile`, from any thread; `file.encoder` and
+`file.decoder` hand out new ones set up the same way, for the app to use or change.
 
 `DebouncedSaver` saves anything, not only files: `DebouncedSaver(delay: .milliseconds(700)) { try await api.post($0) }`.
 Saves run one at a time, in order. With `maxWait`, changes that never settle (typing) are still saved that often.
