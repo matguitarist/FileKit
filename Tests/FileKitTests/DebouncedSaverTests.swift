@@ -204,6 +204,16 @@ struct Refused: Error {}
         #expect(throws: Refused.self) { try saver.finish() }
     }
 
+    @Test func finishGivesUpOnAnAsyncSaveThatRunsTooLongAndKeepsTheValue() throws {
+        let saver = DebouncedSaver<Int>(delay: .seconds(60)) { _ in
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        saver.schedule(3)
+        #expect(throws: DebouncedSaver<Int>.StillSaving.self) { try saver.finish(timeout: .milliseconds(50)) }
+        #expect(saver.hasPending)
+        #expect(saver.takePending() == 3)
+    }
+
     @Test func finishSavesAJSONFile() throws {
         let s = try Scratch()
         defer { s.clean() }

@@ -14,8 +14,10 @@ public final class DebouncedSaver<Value: Sendable> {
     public typealias Save = @Sendable (Value) async throws -> Void
     public typealias Write = @Sendable (Value) throws -> Void
 
-    /// `finish` waited `timeout` and a save was still running, so it wrote nothing: writing now could let the older
-    /// save land after the newest. The newest value is waiting again (`hasPending`, `takePending`).
+    /// `finish` waited `timeout` and a save was still running. The newest value is waiting again (`hasPending`,
+    /// `takePending`). Either an older save was still running, so `finish` wrote nothing (writing then could let the
+    /// older save land after the newest); or, with an async `save`, the save `finish` started itself hadn't
+    /// returned: that save may still finish and land later, so saving the value again writes the same value.
     public struct StillSaving: Error, LocalizedError, Sendable {
         public var errorDescription: String? { "A save was still running" }
     }
@@ -97,7 +99,8 @@ public final class DebouncedSaver<Value: Sendable> {
     /// returns once it is saved. A save already running is waited for first, and older saves that haven't started
     /// are dropped, so none can land after this one. With a `write` (or a `JSONFile`) the value is written on this
     /// thread; with an async `save`, it runs off it while this thread waits. Waits at most `timeout` for a save
-    /// still running: past it, throws `StillSaving` and writes nothing. Throws the save's own error too.
+    /// still running: past it, throws `StillSaving` and the value waits again (an async save it started may still
+    /// land). Throws the save's own error too.
     public func finish(timeout: Duration = .seconds(10)) throws {
         let deadline = Date.now.addingTimeInterval(timeout.seconds)
         var value = takePending()
@@ -123,7 +126,11 @@ public final class DebouncedSaver<Value: Sendable> {
             do { try await save(value) } catch { outcome.set(error) }
             done.signal()
         }
-        if done.wait(timeout: .now() + max(0, deadline.timeIntervalSinceNow)) == .timedOut { throw StillSaving() }
+        if done.wait(timeout: .now() + max(0, deadline.timeIntervalSinceNow)) == .timedOut {
+            // The save may still land; the value waits again so giving up never loses it.
+            pending = value
+            throw StillSaving()
+        }
         if let error = outcome.error { throw error }
     }
 
