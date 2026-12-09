@@ -14,6 +14,7 @@ Shared rules for how every project is laid out and named:
   - `FolderSize`: `allocated(of:)`, `logical(of:)`, `measure` (async), `summary(of:)` (sync); hard links once,
     links not followed, `Options` (excluding, skipping, staysOnVolume, countsEveryLink), `otherAppsData`.
   - `FolderMove`: `move(_:into:keeping:progress:)` (rename on one disk; copy, check, delete across disks),
+    `moveReporting` (`Moved.leftBehind`: old items that couldn't be deleted),
     `databaseFiles`, `listFiles`, `size(of:excluding:)`.
   - `FileClone`: `clone(_:to:fallback:)`, `copy(_:to:stop:copied:)`, `sameVolume`.
   - `JSONFile<Value>`: `load`, `load(or:)`, `save`, `remove`, damaged or unreadable files set aside (`Damaged.cause`).

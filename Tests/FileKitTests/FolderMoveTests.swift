@@ -22,7 +22,7 @@ import Testing
 
     func move(_ source: URL, into parent: URL, keeping: Set<String> = [], copying: Bool,
               progress: (@Sendable (Int64, Int64) -> Void)? = nil) throws(FolderMove.Failure) -> URL {
-        try FolderMove.move(source, into: parent, keeping: keeping, alwaysCopy: copying, progress: progress)
+        try FolderMove.move(source, into: parent, keeping: keeping, alwaysCopy: copying, progress: progress).destination
     }
 
     @Test(arguments: [false, true])
@@ -163,6 +163,28 @@ import Testing
         let target = try s.folder("External")
         #expect(throws: FolderMove.Failure.self) { try move(s.url("App"), into: target, copying: copying) }
         #expect(try fm.contentsOfDirectory(atPath: target.path).isEmpty)
+    }
+
+    /// The copy is in place and checked, but one old item can't be deleted: the app hears which, to tell the person.
+    @Test func itemsThatCantBeDeletedFromTheOldFolderAreReported() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let data = try makeData(s)
+        let before = FolderMove.listFiles(in: data)
+        let target = try s.folder("External")
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: data.appending(path: "Profiles/A/game/saves").path)
+        let moved = try FolderMove.move(data, into: target, keeping: [], alwaysCopy: true, progress: nil)
+        #expect(moved.leftBehind == ["Profiles"])
+        #expect(FolderMove.listFiles(in: moved.destination) == before)
+        #expect(fm.fileExists(atPath: data.appending(path: "Profiles/A/game/saves/sram.srm").path))
+        #expect(!fm.fileExists(atPath: data.appending(path: "Downloads").path))
+
+        let s2 = try Scratch()
+        defer { s2.clean() }
+        let clean = try makeData(s2)
+        let report = try FolderMove.moveReporting(clean, into: try s2.folder("External"))
+        #expect(report.leftBehind.isEmpty)
+        #expect(!fm.fileExists(atPath: clean.path))
     }
 
     @Test func aStagingFolderOfThePersonsIsNeverTouched() throws {

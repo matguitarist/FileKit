@@ -21,6 +21,21 @@ public enum FolderMove {
         case verifyFailed(String)
     }
 
+    /// Where the data went, and what couldn't be deleted from the old folder.
+    public struct Moved: Equatable, Sendable {
+        /// The folder the data is in now.
+        public var destination: URL
+        /// Top-level items (names in the old folder) that were copied, checked and put in place, but couldn't be
+        /// deleted from the old folder, wholly or in part. The data is safe at `destination`; what is left is a stale
+        /// copy the person may want to delete. Empty on one disk, where items are renamed.
+        public var leftBehind: [String]
+
+        public init(destination: URL, leftBehind: [String] = []) {
+            self.destination = destination
+            self.leftBehind = leftBehind
+        }
+    }
+
     /// One regular file or symbolic link, with its path relative to the folder.
     public struct File: Equatable, Sendable {
         public var path: String
@@ -43,18 +58,25 @@ public enum FolderMove {
     @discardableResult
     public static func move(_ source: URL, into parent: URL, keeping: Set<String> = [],
                             progress: (@Sendable (Int64, Int64) -> Void)? = nil) throws(Failure) -> URL {
+        try move(source, into: parent, keeping: keeping, alwaysCopy: false, progress: progress).destination
+    }
+
+    /// `move(_:into:keeping:progress:)`, also saying which old items couldn't be deleted once the copy was in place
+    /// (`Moved.leftBehind`), so the app can tell the person a stale copy is still taking space.
+    public static func moveReporting(_ source: URL, into parent: URL, keeping: Set<String> = [],
+                                     progress: (@Sendable (Int64, Int64) -> Void)? = nil) throws(Failure) -> Moved {
         try move(source, into: parent, keeping: keeping, alwaysCopy: false, progress: progress)
     }
 
     /// `alwaysCopy` takes the other-disk path on one disk, for tests.
     static func move(_ source: URL, into parent: URL, keeping: Set<String>, alwaysCopy: Bool,
-                     progress: (@Sendable (Int64, Int64) -> Void)?) throws(Failure) -> URL {
+                     progress: (@Sendable (Int64, Int64) -> Void)?) throws(Failure) -> Moved {
         let fm = FileManager.default
         let source = source.standardizedFileURL.resolvingSymlinksInPath()
         let parent = parent.standardizedFileURL.resolvingSymlinksInPath()
         let destination = parent.appending(path: source.lastPathComponent, directoryHint: .isDirectory)
         if parent.path == source.path || parent.path.hasPrefix(source.path + "/") { throw .insideItself }
-        if destination.path == source.path { return source }
+        if destination.path == source.path { return Moved(destination: source) }
 
         // A folder that can't be listed is not an empty one: moving "nothing" would report success and leave the data.
         let listed: [String]
@@ -90,7 +112,7 @@ public enum FolderMove {
             }
             removeIfEmpty(source)
             progress?(total, total)
-            return destination
+            return Moved(destination: destination)
         }
 
         let available = (try? parent.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
@@ -138,10 +160,17 @@ public enum FolderMove {
             try? fm.removeItem(at: staging)
             throw .copyFailed(error.localizedDescription)
         }
-        for item in items { try? fm.removeItem(at: source.appending(path: item)) }
+        // The data is in place and checked; an old item that won't go is reported, not hidden.
+        var leftBehind: [String] = []
+        for item in items {
+            let old = source.appending(path: item)
+            do { try fm.removeItem(at: old) } catch {
+                if fm.fileExists(atPath: old.path) || FileClone.isLink(old) { leftBehind.append(item) }
+            }
+        }
         removeIfEmpty(source)
         progress?(total, total)
-        return destination
+        return Moved(destination: destination, leftBehind: leftBehind)
     }
 
     /// The files of an SQLite database (`store`, `-shm`, `-wal`) when it sits right in `folder`, for `keeping`:

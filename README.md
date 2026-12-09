@@ -66,6 +66,9 @@ let moved = try await Task.detached {
 }.value
 ```
 
+`FolderMove.moveReporting` does the same and returns `Moved`: `destination`, and `leftBehind`, the old items it couldn't
+delete once the copy was in place and checked (the data is safe; a stale copy still takes space there).
+
 On one disk each item is renamed, and the renames are undone if one fails. On another disk, everything is copied into
 a hidden staging folder beside the destination (files cloned where the disk can, links kept as links, permissions and
 tags kept), each file is checked (size, and where each link points), then put in place, and only then deleted from the

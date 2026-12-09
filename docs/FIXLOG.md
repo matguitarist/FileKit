@@ -1,5 +1,15 @@
 # Fix log
 
+## 2026-12-09 A move to another disk hid old items it couldn't delete
+
+Symptom: after a move to another disk, part of the old data folder could stay behind (a locked folder, a file in use)
+and the app said nothing, so the person kept paying for a stale copy without knowing.
+Cause: the old items were deleted with `try?`, which dropped every failure.
+Fix: `FolderMove.moveReporting` returns `Moved` with `leftBehind`, the old items that couldn't be deleted;
+`move` still returns the new location.
+Rule: Don't `try?` a step whose failure leaves something the person should know about: collect what failed and
+return it, even when the operation as a whole succeeded.
+
 ## 2026-12-09 A failed copy could remove a folder it didn't make
 
 Symptom: when something appeared at the target between `FileClone.copy`'s check and its first write (another
