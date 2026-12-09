@@ -89,6 +89,59 @@ import Testing
         #expect(summary.logical == 20)
     }
 
+    /// The folder measured and the folders skipped may each be spelled through a symbolic link (/tmp for
+    /// /private/tmp, a link the person made): the same folders are skipped, deep or not.
+    @Test func skippedFoldersMatchWhicheverWayEachSideIsSpelled() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        try s.file("Home/Library/Containers/other.app/big.bin", bytes: 50_000)
+        try s.file("Home/Library/Group Containers/g/shared.bin", bytes: 7_000)
+        try s.file("Home/Library/Preferences/mine.plist", bytes: 20)
+        try s.file("Home/Documents/Deep/Cache/c.bin", bytes: 300)
+        try s.file("Home/Documents/note.txt", bytes: 4)
+        try s.link("Alias", to: "Home")
+        let real = s.url("Home"), alias = s.url("Alias")
+        let tmp = Self.otherSpelling(real)
+        // (A symbolic link given as the folder itself is not followed, so it is measured as nothing.)
+        #expect(try FolderSize.summary(of: alias).logical == 0)
+        for root in [real, tmp, URL(filePath: real.path + "/./Documents/..")] {
+            for base in [real, alias, tmp] {
+                let skipping = [base.appending(path: "Library/Containers"), base.appending(path: "Library/Group Containers"),
+                                base.appending(path: "Documents/Deep/Cache")]
+                let summary = try FolderSize.summary(of: root, options: .init(skipping: skipping))
+                #expect(summary.logical == 24, "measuring \(root.path) skipping under \(base.path)")
+                #expect(summary.files == 2)
+            }
+        }
+        // A folder outside the one measured, or a file's path, skips nothing.
+        let other = try FolderSize.summary(of: real, options: .init(skipping: [s.url("Elsewhere"),
+                                                                                real.appending(path: "Documents/note.txt")]))
+        #expect(other.logical == 57_324)
+    }
+
+    /// A folder's path is read from the root resolved once, not resolved again folder by folder.
+    @Test func aFolderInsideIsReadFromTheResolvedRoot() throws {
+        #expect(FolderSize.resolvedPath(of: URL(filePath: "/nowhere/a/b/c/"), walked: "/nowhere/a/", resolved: "/x/y/") == "/x/y/b/c")
+        let s = try Scratch()
+        defer { s.clean() }
+        try s.folder("Home/Library/Containers")
+        // The walk hands back folders spelled as the root was, so the quick path is the one taken.
+        for root in [s.url("Home"), Self.otherSpelling(s.url("Home"))] {
+            let walked = FolderSize.walkedPrefix(root)
+            let walker = try #require(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil))
+            for case let item as URL in walker {
+                #expect(item.standardizedFileURL.path(percentEncoded: false).hasPrefix(walked),
+                        "\(item.standardizedFileURL.path(percentEncoded: false)) from \(walked)")
+            }
+        }
+    }
+
+    /// The same folder through /var or /private/var (the temporary folder is under both).
+    static func otherSpelling(_ url: URL) -> URL {
+        let path = url.path(percentEncoded: false)
+        return URL(filePath: path.hasPrefix("/private/") ? String(path.dropFirst(8)) : "/private" + path)
+    }
+
     @Test func otherAppsDataIsInTheHomeLibrary() {
         let paths = FolderSize.otherAppsData.map(\.path)
         #expect(paths.contains { $0.hasSuffix("/Library/Containers") })

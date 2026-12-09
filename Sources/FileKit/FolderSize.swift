@@ -93,6 +93,10 @@ public enum FolderSize {
         closedir(handle)
 
         let skipped = Set(options.skipping.map(\.fileKitPath))
+        // Resolved once: a folder found inside is the resolved root plus its path below it, since the walk doesn't
+        // follow links. Resolving every folder's path again costs a system call per component.
+        let walked = walkedPrefix(url)
+        let resolved = skipped.isEmpty ? "" : url.fileKitPath + "/"
         let volume = top.volumeIdentifier as? NSObject
         guard let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: [],
                                                           errorHandler: { _, _ in true }) else { return result }
@@ -108,7 +112,10 @@ public enum FolderSize {
                 continue
             }
             if isFolder {
-                if !skipped.isEmpty, skipped.contains(item.fileKitPath) { walker.skipDescendants(); continue }
+                if !skipped.isEmpty, skipped.contains(Self.resolvedPath(of: item, walked: walked, resolved: resolved)) {
+                    walker.skipDescendants()
+                    continue
+                }
                 if options.staysOnVolume, let volume, let other = values.volumeIdentifier as? NSObject, !volume.isEqual(other) {
                     walker.skipDescendants()
                     continue
@@ -119,6 +126,18 @@ public enum FolderSize {
         }
         if Task.isCancelled { throw CancellationError() }
         return result
+    }
+
+    /// What the path of everything found walking `url` starts with.
+    static func walkedPrefix(_ url: URL) -> String {
+        url.standardizedFileURL.path(percentEncoded: false).replacing(/\/$/, with: "") + "/"
+    }
+
+    /// The path of `item`, found by walking the folder spelled `walked`, as `fileKitPath` reads it.
+    static func resolvedPath(of item: URL, walked: String, resolved: String) -> String {
+        let path = item.standardizedFileURL.path(percentEncoded: false).replacing(/\/$/, with: "")
+        guard path.hasPrefix(walked) else { return item.fileKitPath }
+        return resolved + path.dropFirst(walked.count)
     }
 
     private static func add(_ values: URLResourceValues, to result: inout Summary, linked: inout HardLinks,
@@ -150,7 +169,8 @@ extension FolderSize {
 }
 
 extension URL {
-    /// The path with /tmp and /var read as /private/..., so two spellings of one folder compare equal.
+    /// The path with symbolic links resolved (/tmp and /private/tmp read the same), so two spellings of one folder
+    /// compare equal. A system call per component: resolve a root once, not every folder under it.
     var fileKitPath: String {
         standardizedFileURL.resolvingSymlinksInPath().path(percentEncoded: false)
             .replacing(/\/$/, with: "")
