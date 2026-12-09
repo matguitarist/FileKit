@@ -127,6 +127,28 @@ import Testing
         #expect(!fm.fileExists(atPath: target.appending(path: "App").path))
     }
 
+    /// The second rename fails (a folder without write permission can't change parent): the first is undone, on one
+    /// disk (from the old folder) and on another (from the staging folder into a folder that already exists).
+    @Test(arguments: [false, true])
+    func aRenameThatFailsHalfwayIsUndone(copying: Bool) throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        try s.file("App/A.txt", bytes: 3)
+        let locked = try s.folder("App/B")
+        try s.file("App/App.store", bytes: 2)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        let before = FolderMove.listFiles(in: s.url("App"))
+        let target = try s.folder("External")
+        try s.file("External/App/App.store", bytes: 1)
+        #expect(throws: FolderMove.Failure.self) {
+            try move(s.url("App"), into: target, keeping: Self.database, copying: copying)
+        }
+        #expect(FolderMove.listFiles(in: s.url("App")) == before)
+        #expect(fm.fileExists(atPath: s.url("App/B").path))
+        #expect(try fm.contentsOfDirectory(atPath: s.url("External/App").path) == ["App.store"])
+        #expect(try fm.contentsOfDirectory(atPath: target.path) == ["App"])
+    }
+
     /// A file that can't be read stops the copy; nothing is left at the destination.
     @Test func aFailedCopyLeavesTheOldFolderIntact() throws {
         let s = try Scratch()

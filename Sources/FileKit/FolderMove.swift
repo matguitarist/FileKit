@@ -98,15 +98,10 @@ public enum FolderMove {
         // Same disk: a rename is instant. Undo the renames done so far if one fails.
         if !alwaysCopy, FileClone.sameVolume(source, parent) {
             let made = !fm.fileExists(atPath: destination.path)
-            var moved: [String] = []
             do {
                 try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-                for item in items {
-                    try fm.moveItem(at: source.appending(path: item), to: destination.appending(path: item))
-                    moved.append(item)
-                }
+                try rename(items, from: source, to: destination)
             } catch {
-                for item in moved.reversed() { try? fm.moveItem(at: destination.appending(path: item), to: source.appending(path: item)) }
                 if made { removeIfEmpty(destination) }
                 throw .copyFailed(error.localizedDescription)
             }
@@ -144,16 +139,7 @@ public enum FolderMove {
         do {
             if fm.fileExists(atPath: destination.path) {
                 // Into the existing folder: the staging folder is on the same disk, so these are renames.
-                var moved: [String] = []
-                do {
-                    for item in items {
-                        try fm.moveItem(at: staging.appending(path: item), to: destination.appending(path: item))
-                        moved.append(item)
-                    }
-                } catch {
-                    for item in moved { try? fm.removeItem(at: destination.appending(path: item)) }
-                    throw error
-                }
+                try rename(items, from: staging, to: destination)
                 try? fm.removeItem(at: staging)
             } else {
                 try fm.moveItem(at: staging, to: destination)
@@ -220,6 +206,22 @@ public enum FolderMove {
         if let important, important > 0 { return important }
         if let plain { return Int64(plain) }
         return .max
+    }
+
+    /// Renames each item from `from` into `to`. When one fails, those already renamed go back, last first, and the
+    /// error is thrown: `from` is as it was (on one disk the old folder, on another the staging folder, removed after).
+    private static func rename(_ items: [String], from: URL, to: URL) throws {
+        let fm = FileManager.default
+        var moved: [String] = []
+        do {
+            for item in items {
+                try fm.moveItem(at: from.appending(path: item), to: to.appending(path: item))
+                moved.append(item)
+            }
+        } catch {
+            for item in moved.reversed() { try? fm.moveItem(at: to.appending(path: item), to: from.appending(path: item)) }
+            throw error
+        }
     }
 
     private static func relativePath(of url: URL, in base: URL) -> String {
