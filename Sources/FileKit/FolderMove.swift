@@ -115,8 +115,10 @@ public enum FolderMove {
             return Moved(destination: destination)
         }
 
-        let available = (try? parent.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? Int64.max
+        let space = try? parent.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                         .volumeAvailableCapacityKey])
+        let available = availableSpace(important: space?.volumeAvailableCapacityForImportantUsage,
+                                       plain: space?.volumeAvailableCapacity)
         if available < total { throw .notEnoughSpace(needed: total, available: available) }
 
         // A name of our own, so nothing the person keeps there is ever replaced.
@@ -209,6 +211,15 @@ public enum FolderMove {
     /// Bytes in the files under `folder` (what a move copies), leaving out the top-level items in `excluding`.
     public static func size(of folder: URL, excluding: Set<String> = []) -> Int64 {
         listFiles(in: folder, excluding: excluding).reduce(0) { $0 + $1.size }
+    }
+
+    /// Free bytes for the copy. "Important usage" counts space macOS can free too, but some disks (external, network,
+    /// not APFS) read 0 or nothing there: then the plain free space. Neither known: don't refuse (a copy that runs out
+    /// of space fails and leaves the old folder as it was).
+    static func availableSpace(important: Int64?, plain: Int?) -> Int64 {
+        if let important, important > 0 { return important }
+        if let plain { return Int64(plain) }
+        return .max
     }
 
     private static func relativePath(of url: URL, in base: URL) -> String {

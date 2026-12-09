@@ -1,5 +1,16 @@
 # Fix log
 
+## 2026-12-09 A move to an external disk with room could say there wasn't enough space
+
+Symptom: `FolderMove.move` to another disk threw `.notEnoughSpace(needed:available: 0)` on a disk with plenty of
+room.
+Cause: it read only `volumeAvailableCapacityForImportantUsage`, which some disks (external, network, not APFS)
+report as 0 or not at all.
+Fix: `FolderMove.availableSpace` uses the important-usage figure when it is above 0, else
+`volumeAvailableCapacity`, else doesn't refuse.
+Rule: Read free space as important-usage capacity with a fallback to plain available capacity; never trust a 0 from
+the important-usage key alone.
+
 ## 2026-12-09 Files on a disk mounted inside a folder could be counted as hard links of each other
 
 Symptom: sizing a folder with another disk mounted inside it (`staysOnVolume` off) could leave out a hard-linked file:

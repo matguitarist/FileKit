@@ -187,6 +187,16 @@ import Testing
         #expect(!fm.fileExists(atPath: clean.path))
     }
 
+    /// Some disks (external, network, not APFS) read 0 or nothing for "important usage": the plain free space counts then.
+    @Test func freeSpaceFallsBackWhenImportantUsageReadsNothing() {
+        #expect(FolderMove.availableSpace(important: 7_000, plain: 5_000) == 7_000)
+        #expect(FolderMove.availableSpace(important: 0, plain: 5_000) == 5_000)
+        #expect(FolderMove.availableSpace(important: nil, plain: 5_000) == 5_000)
+        #expect(FolderMove.availableSpace(important: 0, plain: 0) == 0)
+        #expect(FolderMove.availableSpace(important: nil, plain: nil) == .max)
+        #expect(FolderMove.availableSpace(important: 0, plain: nil) == .max)
+    }
+
     @Test func aStagingFolderOfThePersonsIsNeverTouched() throws {
         let s = try Scratch()
         defer { s.clean() }
