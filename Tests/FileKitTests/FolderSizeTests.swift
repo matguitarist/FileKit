@@ -139,6 +139,15 @@ import Testing
         #expect(summary.logical == 1_000)
     }
 
+    /// Two disks number their files on their own: the same file number on each is two files, not one hard link.
+    @Test func theSameFileNumberOnTwoDisksIsTwoFiles() {
+        var links = FolderSize.HardLinks()
+        let seen = [("disk A", 16), ("disk A", 16), ("disk B", 16), ("disk B", 16)].map { disk, id in
+            links.firstTime(volume: NSString(string: disk), id: UInt64(id))
+        }
+        #expect(seen == [true, false, true, false])
+    }
+
     @Test func everyLinkCanCountAsACopyWouldNeed() throws {
         let s = try Scratch()
         defer { s.clean() }

@@ -1,5 +1,14 @@
 # Fix log
 
+## 2026-12-09 Files on a disk mounted inside a folder could be counted as hard links of each other
+
+Symptom: sizing a folder with another disk mounted inside it (`staysOnVolume` off) could leave out a hard-linked file:
+two fresh APFS disk images each gave their first file the number 16 (`stat`: devices 16777255 and 16777259, both
+inode 16), so the second counted as a link of the first.
+Cause: `FolderSize` remembered hard-linked files by file number alone, and a file number is only unique on its disk.
+Fix: `FolderSize.HardLinks` keys on the volume identifier and the file number.
+Rule: Identify a file by (volume, file number), never by the file number alone.
+
 ## 2026-12-09 A move to another disk hid old items it couldn't delete
 
 Symptom: after a move to another disk, part of the old data folder could stay behind (a locked folder, a file in use)

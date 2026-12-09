@@ -83,7 +83,7 @@ public enum FolderSize {
         guard let top = try? url.resourceValues(forKeys: keys) else { throw Failure.unreadable }
         var result = Summary()
         if top.isSymbolicLink == true { return result }
-        var linked: Set<UInt64> = []
+        var linked = HardLinks()
         guard top.isDirectory == true else {
             add(top, to: &result, linked: &linked, everyLink: options.countsEveryLink)
             return result
@@ -121,14 +121,31 @@ public enum FolderSize {
         return result
     }
 
-    private static func add(_ values: URLResourceValues, to result: inout Summary, linked: inout Set<UInt64>,
+    private static func add(_ values: URLResourceValues, to result: inout Summary, linked: inout HardLinks,
                             everyLink: Bool) {
         guard values.isRegularFile == true, values.isSymbolicLink != true else { return }
         // A file with several names counts the first time only.
-        if !everyLink, (values.linkCount ?? 1) > 1, let id = values.fileIdentifier, !linked.insert(id).inserted { return }
+        if !everyLink, (values.linkCount ?? 1) > 1, let id = values.fileIdentifier,
+           !linked.firstTime(volume: values.volumeIdentifier as? NSObject, id: id) { return }
         result.files += 1
         result.allocated += Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0)
         result.logical += Int64(values.fileSize ?? 0)
+    }
+}
+
+extension FolderSize {
+    /// Files with several names, seen once. A file number is only unique on its own disk, so the key is both.
+    struct HardLinks {
+        private struct Key: Hashable {
+            let volume: NSObject?
+            let id: UInt64
+        }
+        private var seen: Set<Key> = []
+
+        /// True the first time this file is seen on this disk.
+        mutating func firstTime(volume: NSObject?, id: UInt64) -> Bool {
+            seen.insert(Key(volume: volume, id: id)).inserted
+        }
     }
 }
 
