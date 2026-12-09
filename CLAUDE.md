@@ -19,7 +19,8 @@ Shared rules for how every project is laid out and named:
   - `FileClone`: `clone(_:to:fallback:)`, `copy(_:to:stop:copied:)`, `sameVolume`.
   - `JSONFile<Value>`: `load`, `load(or:)`, `save`, `remove`, damaged or unreadable files set aside (`Damaged.cause`).
   - `DebouncedSaver<Value>`: `schedule`, `flush`, `finish` (sync, at quit), `takePending`, `cancel`, `maxWait`, `write:`.
-  - `Keychain`: `string`/`data(for:)`, `set(_:for:)`, `remove`, `contains`, `adopt(_:from:)`, `inMemory(service:)`.
+  - `Keychain`: `string`/`data(for:)` (nil also when locked), `readString`/`readData(for:)` (throw `Failure`,
+    `isLocked`), `set(_:for:)`, `remove`, `contains`, `adopt(_:from:)`, `inMemory(service:)`.
 - `Tests/FileKitTests/` Swift Testing. Files only under `FileManager.default.temporaryDirectory` (`Scratch`); Keychain
   tests use a service named `FileKitTests.<uuid>` and remove it.
 

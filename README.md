@@ -130,7 +130,14 @@ value back, but a save already running could then land after the one the app mak
 ```swift
 let keychain = Keychain(service: "com.example.app")
 try keychain.set(token, for: "steam")            // nil or "" removes it
-let token = keychain.string(for: "steam")        // nil when there is none
+let token = keychain.string(for: "steam")        // nil when there is none (or it can't be read now)
+
+// Telling a locked Keychain from a missing secret (a sync running while the Mac is locked):
+do {
+    token = try keychain.readString(for: "steam")  // nil only when there is none
+} catch let failure where failure.isLocked {
+    // locked: try again once unlocked, and don't ask for the secret again
+}
 try keychain.set(keyData, for: "sync-key")       // Data too
 try keychain.remove(nil)                         // every item of the service
 

@@ -31,6 +31,9 @@ public struct Keychain: Sendable, Equatable {
     /// The Keychain said no; `status` is its OSStatus.
     public struct Failure: Error, LocalizedError, Equatable, Sendable {
         public let status: OSStatus
+        /// The Keychain is locked (or the device hasn't been unlocked since it started): the secret may be there, but
+        /// can't be read now (`errSecInteractionNotAllowed`). Try again once unlocked; don't treat it as missing.
+        public var isLocked: Bool { status == errSecInteractionNotAllowed }
         public var errorDescription: String? {
             (SecCopyErrorMessageString(status, nil) as String?) ?? "Keychain error \(status)"
         }
@@ -67,7 +70,7 @@ public struct Keychain: Sendable, Equatable {
 
     // MARK: Strings
 
-    /// The secret as text, nil when there is none (or the Keychain is locked or said no).
+    /// The secret as text, nil when there is none (or the Keychain is locked or said no: `readString(for:)` tells).
     public func string(for account: String?) -> String? {
         data(for: account).map { String(decoding: $0, as: UTF8.self) }
     }
@@ -80,15 +83,37 @@ public struct Keychain: Sendable, Equatable {
 
     // MARK: Data
 
-    /// The secret's bytes, nil when there is none.
+    /// The secret as text, nil when there is none. Throws `Failure` when the Keychain can't say: locked
+    /// (`isLocked`), a prompt the person cancelled, or another error.
+    public func readString(for account: String?) throws(Failure) -> String? {
+        try readData(for: account).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// The secret's bytes, nil when there is none (or the Keychain is locked or said no: `readData(for:)` tells).
     public func data(for account: String?) -> Data? {
+        try? readData(for: account)
+    }
+
+    /// The secret's bytes, nil when there is none. Throws `Failure` when the Keychain can't say: locked
+    /// (`isLocked`, such as a background task before the first unlock), a prompt the person cancelled, or another error,
+    /// so an app doesn't take a locked Keychain for a missing secret and ask for it again or write over it.
+    public func readData(for account: String?) throws(Failure) -> Data? {
         if inMemory { return Self.memory.withLock { $0[service]?[account ?? ""] } }
         var search = query(account)
         search[kSecReturnData as String] = true
         search[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(search as CFDictionary, &result) == errSecSuccess else { return nil }
-        return result as? Data
+        let status = SecItemCopyMatching(search as CFDictionary, &result)
+        return try Self.found(status: status, result: result)
+    }
+
+    /// What a search answered: the data, nil for no item, or the failure.
+    static func found(status: OSStatus, result: CFTypeRef?) throws(Failure) -> Data? {
+        switch status {
+        case errSecSuccess: return result as? Data
+        case errSecItemNotFound: return nil
+        default: throw Failure(status: status)
+        }
     }
 
     /// Stores `data`, replacing the old one and keeping the item (so its access list stays). Nil removes the item.

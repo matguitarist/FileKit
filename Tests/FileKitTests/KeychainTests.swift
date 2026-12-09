@@ -118,4 +118,31 @@ import Testing
         #expect(other.string(for: "a") == nil)
         try one.remove(nil)
     }
+
+    /// A Keychain that is locked (or a prompt the person cancelled) is not "no secret": the throwing read says which.
+    @Test func aLockedKeychainIsToldApartFromAMissingSecret() throws {
+        #expect(try Keychain.found(status: errSecItemNotFound, result: nil) == nil)
+        #expect(try Keychain.found(status: errSecSuccess, result: Data([1, 2]) as CFData) == Data([1, 2]))
+        #expect { try Keychain.found(status: errSecInteractionNotAllowed, result: nil) } throws: {
+            ($0 as? Keychain.Failure)?.isLocked == true
+        }
+        #expect { try Keychain.found(status: errSecUserCanceled, result: nil) } throws: {
+            ($0 as? Keychain.Failure).map { !$0.isLocked && $0.status == errSecUserCanceled } == true
+        }
+    }
+
+    @Test func theThrowingReadFindsWhatIsThereAndNilForWhatIsnt() throws {
+        let keychain = Keychain(service: Self.service())
+        defer { try? keychain.remove(nil) }
+        #expect(try keychain.readData(for: "token") == nil)
+        #expect(try keychain.readString(for: "token") == nil)
+        try keychain.set("abc", for: "token")
+        #expect(try keychain.readString(for: "token") == "abc")
+        #expect(try keychain.readData(for: "token") == Data("abc".utf8))
+        let memory = Keychain.inMemory(service: Self.service())
+        defer { try? memory.remove(nil) }
+        #expect(try memory.readString(for: "token") == nil)
+        try memory.set("xyz", for: "token")
+        #expect(try memory.readString(for: "token") == "xyz")
+    }
 }

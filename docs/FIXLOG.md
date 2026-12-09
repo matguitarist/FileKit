@@ -1,5 +1,17 @@
 # Fix log
 
+## 2026-12-09 A locked Keychain read as "no secret"
+
+Symptom: `Keychain.data(for:)` and `string(for:)` returned nil while the Keychain was locked
+(`errSecInteractionNotAllowed`, such as a background sync before the first unlock) or when the person cancelled a
+Keychain prompt, the same nil as for a secret that was never saved, so an app could ask for the key again or write
+over it.
+Cause: every status other than `errSecSuccess` from `SecItemCopyMatching` was turned into nil.
+Fix: `Keychain.readData(for:)` and `readString(for:)` return nil only for `errSecItemNotFound` and throw
+`Keychain.Failure` otherwise, with `isLocked` for a locked Keychain; `data(for:)` and `string(for:)` stay as they were.
+Rule: Never fold "can't read it now" into "it isn't there": return nil only for the not-found status, and throw every
+other one so the caller can wait or retry instead of acting as if the data were missing.
+
 ## 2026-12-09 A move to an external disk with room could say there wasn't enough space
 
 Symptom: `FolderMove.move` to another disk threw `.notEnoughSpace(needed:available: 0)` on a disk with plenty of
