@@ -141,6 +141,30 @@ import Testing
         #expect(try fm.contentsOfDirectory(atPath: target.path).isEmpty)
     }
 
+    /// A data folder that can't be listed isn't "moved" with nothing in it, and is never removed.
+    @Test(arguments: [false, true])
+    func aSourceThatCantBeReadIsRefusedAndKeptWhole(copying: Bool) throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let data = try makeData(s)
+        let before = FolderMove.listFiles(in: data)
+        let target = try s.folder("External")
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: data.path)
+        #expect(throws: FolderMove.Failure.self) { try move(data, into: target, copying: copying) }
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: data.path)
+        #expect(FolderMove.listFiles(in: data) == before)
+        #expect(try fm.contentsOfDirectory(atPath: target.path).isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func aSourceThatIsGoneIsRefused(copying: Bool) throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let target = try s.folder("External")
+        #expect(throws: FolderMove.Failure.self) { try move(s.url("App"), into: target, copying: copying) }
+        #expect(try fm.contentsOfDirectory(atPath: target.path).isEmpty)
+    }
+
     @Test func aStagingFolderOfThePersonsIsNeverTouched() throws {
         let s = try Scratch()
         defer { s.clean() }

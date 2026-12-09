@@ -1,5 +1,17 @@
 # Fix log
 
+## 2026-12-09 Moving a data folder that couldn't be read "succeeded" with nothing moved
+
+Symptom: `FolderMove.move` on a data folder without read permission, or one already gone, returned the new location
+with an empty folder there, and the app would have pointed at it; the old folder could then be removed whole by
+`removeIfEmpty`, which also read "can't list it" as "empty".
+Cause: `try? contentsOfDirectory ?? []` turned a read error into an empty list, at the start of the move and in the
+check before removing the old folder.
+Fix: `FolderMove.move` throws `.copyFailed` when the folder can't be listed; `removeIfEmpty` leaves a folder it
+can't list and removes an empty one with `rmdir`, never recursively.
+Rule: Never turn a failed directory listing into an empty one where emptiness decides whether data is moved or
+deleted: an unreadable folder is an error, and "remove if empty" must use a call that fails when it isn't.
+
 ## 2026-12-09 A failed write at quit lost the newest value
 
 Symptom: `finish()` threw the write's error (a full disk, a locked file) and `hasPending` was false, so a retry or a

@@ -15,7 +15,7 @@ public enum FolderMove {
         /// The chosen folder is the data folder or inside it.
         case insideItself
         case notEnoughSpace(needed: Int64, available: Int64)
-        /// A copy or a rename failed; the old folder is unchanged.
+        /// A copy or a rename failed, or the data folder couldn't be read (or is gone); the old folder is unchanged.
         case copyFailed(String)
         /// A copied file doesn't match the original (its path relative to the folder); the old folder is unchanged.
         case verifyFailed(String)
@@ -56,7 +56,10 @@ public enum FolderMove {
         if parent.path == source.path || parent.path.hasPrefix(source.path + "/") { throw .insideItself }
         if destination.path == source.path { return source }
 
-        let items = ((try? fm.contentsOfDirectory(atPath: source.path)) ?? []).filter { !keeping.contains($0) }.sorted()
+        // A folder that can't be listed is not an empty one: moving "nothing" would report success and leave the data.
+        let listed: [String]
+        do { listed = try fm.contentsOfDirectory(atPath: source.path) } catch { throw .copyFailed(error.localizedDescription) }
+        let items = listed.filter { !keeping.contains($0) }.sorted()
         var isFolder: ObjCBool = false
         if fm.fileExists(atPath: destination.path, isDirectory: &isFolder) || FileClone.isLink(destination) {
             guard isFolder.boolValue, !FileClone.isLink(destination) else { throw .destinationExists(source.lastPathComponent) }
@@ -184,8 +187,12 @@ public enum FolderMove {
         return path.hasPrefix(root + "/") ? String(path.dropFirst(root.count + 1)) : url.lastPathComponent
     }
 
+    /// Removes `folder` only when it holds nothing but a .DS_Store. One that can't be listed may still hold data, so
+    /// it stays; and the last step is `rmdir`, which can't remove anything that appeared in the meantime.
     private static func removeIfEmpty(_ folder: URL) {
-        let left = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        if left.allSatisfy({ $0 == ".DS_Store" }) { try? FileManager.default.removeItem(at: folder) }
+        let fm = FileManager.default
+        guard let left = try? fm.contentsOfDirectory(atPath: folder.path), left.allSatisfy({ $0 == ".DS_Store" }) else { return }
+        if !left.isEmpty { try? fm.removeItem(at: folder.appending(path: ".DS_Store")) }
+        _ = rmdir(folder.path)
     }
 }

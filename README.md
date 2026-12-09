@@ -70,7 +70,8 @@ On one disk each item is renamed, and the renames are undone if one fails. On an
 a hidden staging folder beside the destination (files cloned where the disk can, links kept as links, permissions and
 tags kept), each file is checked (size, and where each link points), then put in place, and only then deleted from the
 old folder. Any failure before that leaves the old folder as it was. A destination that already has one of the items
-is refused (`.destinationExists`), so nothing is overwritten. Errors are cases (`destinationExists`, `insideItself`,
+is refused (`.destinationExists`), so nothing is overwritten. A data folder that can't be read, or is gone, is refused
+(`.copyFailed`) rather than "moved" empty, and an old folder is removed only once it is really empty. Errors are cases (`destinationExists`, `insideItself`,
 `notEnoughSpace`, `copyFailed`, `verifyFailed`) for the app to word in its own languages.
 
 ## Clone
