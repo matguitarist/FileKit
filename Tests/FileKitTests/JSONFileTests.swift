@@ -132,4 +132,83 @@ struct Library: Codable, Equatable, Sendable {
         try Data("{ not json".utf8).write(to: file.url)
         #expect { try file.load() } throws: { ($0 as? JSONFile<Library>.Damaged)?.cause == .notTheValue }
     }
+
+    /// Every date style and layout writes what a JSONEncoder set up the same way writes, and reads back.
+    @Test(arguments: [JSONFile<Library>.Dates.iso8601, .foundation, .secondsSince1970], [true, false])
+    func eachStyleWritesWhatItsEncoderWrites(dates: JSONFile<Library>.Dates, pretty: Bool) throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let file = JSONFile<Library>(s.url("library.json"), dates: dates, pretty: pretty)
+        try file.save(sample)
+        let expected = JSONEncoder()
+        if pretty { expected.outputFormatting = [.prettyPrinted, .sortedKeys] }
+        switch dates {
+        case .iso8601: expected.dateEncodingStrategy = .iso8601
+        case .foundation: expected.dateEncodingStrategy = .deferredToDate
+        case .secondsSince1970: expected.dateEncodingStrategy = .secondsSince1970
+        }
+        let written = try Data(contentsOf: file.url), wanted = try expected.encode(sample)
+        if pretty {
+            #expect(written == wanted)
+        } else {
+            // Without sorted keys the order may differ from one encode to the next: compare the values.
+            #expect(!written.contains(UInt8(ascii: "\n")))
+            let a = try JSONSerialization.jsonObject(with: written) as? NSDictionary
+            let b = try JSONSerialization.jsonObject(with: wanted) as? NSDictionary
+            #expect(a != nil && a == b)
+        }
+        #expect(try file.load() == sample)
+        // Changing the style of a file value changes what it writes.
+        var other = file
+        other.pretty.toggle()
+        try other.save(sample)
+        #expect(try Data(contentsOf: file.url).contains(UInt8(ascii: "\n")) == !pretty)
+        #expect(try other.load() == sample)
+    }
+
+    /// The encoder and decoder a file hands out are the app's own to change: changing one doesn't change the file's.
+    @Test func theCodersItHandsOutAreTheAppsOwn() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let file = JSONFile<Library>(s.url("library.json"), dates: .secondsSince1970, pretty: false)
+        let encoder = file.encoder
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = .prettyPrinted
+        #expect(file.encoder !== encoder)
+        try file.save(sample)
+        #expect(try String(contentsOf: file.url, encoding: .utf8).contains("1700000000"))
+        let decoder = file.decoder
+        decoder.dateDecodingStrategy = .iso8601
+        #expect(try file.load() == sample)
+    }
+
+    @Test func savesAndLoadsShareOneCoderPerStyle() {
+        #expect(JSONCoders.encoder(JSONFile<Library>.Dates.iso8601, pretty: true)
+                === JSONCoders.encoder(JSONFile<[String]>.Dates.iso8601, pretty: true))
+        #expect(JSONCoders.encoder(JSONFile<Library>.Dates.iso8601, pretty: true)
+                !== JSONCoders.encoder(JSONFile<Library>.Dates.iso8601, pretty: false))
+        #expect(JSONCoders.decoder(JSONFile<Library>.Dates.secondsSince1970)
+                === JSONCoders.decoder(JSONFile<Library>.Dates.secondsSince1970))
+    }
+
+    /// Many files saved and read at once from many threads each come back whole.
+    @Test func savesAndLoadsFromManyThreadsAtOnce() async throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let root = s.root
+        let sample = sample
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for index in 0..<64 {
+                group.addTask {
+                    let file = JSONFile<Library>(root.appending(path: "f\(index % 8)/library-\(index).json"),
+                                                 dates: index % 2 == 0 ? .iso8601 : .secondsSince1970, pretty: index % 3 == 0)
+                    for _ in 0..<10 {
+                        try file.save(sample)
+                        #expect(try file.load() == sample)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
 }

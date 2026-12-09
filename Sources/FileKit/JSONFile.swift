@@ -56,7 +56,7 @@ public struct JSONFile<Value: Codable>: Sendable {
             throw damaged(.unreadable, error, setAside: setAsideDamaged)
         }
         do {
-            return try decoder.decode(Value.self, from: data)
+            return try JSONCoders.decoder(dates).decode(Value.self, from: data)
         } catch {
             throw damaged(.notTheValue, error, setAside: setAsideDamaged)
         }
@@ -83,7 +83,7 @@ public struct JSONFile<Value: Codable>: Sendable {
 
     /// Writes the value atomically, making the folder when needed.
     public func save(_ value: Value) throws {
-        let data = try encoder.encode(value)
+        let data = try JSONCoders.encoder(dates, pretty: pretty).encode(value)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
@@ -94,26 +94,11 @@ public struct JSONFile<Value: Codable>: Sendable {
         try FileManager.default.removeItem(at: url)
     }
 
-    public var encoder: JSONEncoder {
-        let encoder = JSONEncoder()
-        if pretty { encoder.outputFormatting = [.prettyPrinted, .sortedKeys] }
-        switch dates {
-        case .iso8601: encoder.dateEncodingStrategy = .iso8601
-        case .foundation: encoder.dateEncodingStrategy = .deferredToDate
-        case .secondsSince1970: encoder.dateEncodingStrategy = .secondsSince1970
-        }
-        return encoder
-    }
+    /// A new encoder set up like the file's, for the app to use or change; the file's own saves use a shared one.
+    public var encoder: JSONEncoder { JSONCoders.makeEncoder(dates, pretty: pretty) }
 
-    public var decoder: JSONDecoder {
-        let decoder = JSONDecoder()
-        switch dates {
-        case .iso8601: decoder.dateDecodingStrategy = .iso8601
-        case .foundation: decoder.dateDecodingStrategy = .deferredToDate
-        case .secondsSince1970: decoder.dateDecodingStrategy = .secondsSince1970
-        }
-        return decoder
-    }
+    /// A new decoder set up like the file's, for the app to use or change; the file's own loads use a shared one.
+    public var decoder: JSONDecoder { JSONCoders.makeDecoder(dates) }
 
     private static func describe(_ error: any Error) -> String {
         guard let error = error as? DecodingError else { return error.localizedDescription }
@@ -124,5 +109,57 @@ public struct JSONFile<Value: Codable>: Sendable {
         @unknown default:
             return error.localizedDescription
         }
+    }
+}
+
+/// One encoder per style and one decoder per date style, made once and shared by every `JSONFile` instead of built
+/// on every save and load. Their settings never change after they are made, and
+/// JSONEncoder and JSONDecoder encode and decode from any thread at once.
+enum JSONCoders {
+    private struct Shared: @unchecked Sendable {
+        let encoders: [Int: JSONEncoder]
+        let decoders: [Int: JSONDecoder]
+    }
+
+    private static let styles: [JSONFile<Int>.Dates] = [.iso8601, .foundation, .secondsSince1970]
+
+    private static let shared = Shared(
+        encoders: Dictionary(uniqueKeysWithValues: styles.flatMap { dates in
+            [true, false].map { pretty in (key(dates, pretty: pretty), makeEncoder(dates, pretty: pretty)) }
+        }),
+        decoders: Dictionary(uniqueKeysWithValues: styles.map { (key($0, pretty: false), makeDecoder($0)) }))
+
+    private static func key<V>(_ dates: JSONFile<V>.Dates, pretty: Bool) -> Int {
+        let base = switch dates { case .iso8601: 0; case .foundation: 2; case .secondsSince1970: 4 }
+        return base + (pretty ? 1 : 0)
+    }
+
+    static func encoder<V>(_ dates: JSONFile<V>.Dates, pretty: Bool) -> JSONEncoder {
+        shared.encoders[key(dates, pretty: pretty)]!
+    }
+
+    static func decoder<V>(_ dates: JSONFile<V>.Dates) -> JSONDecoder {
+        shared.decoders[key(dates, pretty: false)]!
+    }
+
+    static func makeEncoder<V>(_ dates: JSONFile<V>.Dates, pretty: Bool) -> JSONEncoder {
+        let encoder = JSONEncoder()
+        if pretty { encoder.outputFormatting = [.prettyPrinted, .sortedKeys] }
+        switch dates {
+        case .iso8601: encoder.dateEncodingStrategy = .iso8601
+        case .foundation: encoder.dateEncodingStrategy = .deferredToDate
+        case .secondsSince1970: encoder.dateEncodingStrategy = .secondsSince1970
+        }
+        return encoder
+    }
+
+    static func makeDecoder<V>(_ dates: JSONFile<V>.Dates) -> JSONDecoder {
+        let decoder = JSONDecoder()
+        switch dates {
+        case .iso8601: decoder.dateDecodingStrategy = .iso8601
+        case .foundation: decoder.dateDecodingStrategy = .deferredToDate
+        case .secondsSince1970: decoder.dateDecodingStrategy = .secondsSince1970
+        }
+        return decoder
     }
 }
