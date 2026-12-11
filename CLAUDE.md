@@ -23,6 +23,7 @@ Shared rules for how every project is laid out and named:
   - `DebouncedSaver<Value>`: `schedule`, `flush`, `finish` (sync, at quit), `takePending`, `cancel`, `maxWait`, `write:`.
   - `Keychain`: `string`/`data(for:)` (nil also when locked), `readString`/`readData(for:)` (throw `Failure`,
     `isLocked`), `set(_:for:)`, `remove`, `contains`, `adopt(_:from:)`, `inMemory(service:)`.
+  - `Symlink`: `resolve(_:maxHops:)` (`SymlinkResolution`: `.target`, `.broken`, `.loop`), `directoryTarget(of:)`.
 - `Tests/FileKitTests/` Swift Testing. Files only under `FileManager.default.temporaryDirectory` (`Scratch`); Keychain
   tests use a service named `FileKitTests.<uuid>` and remove it.
 
