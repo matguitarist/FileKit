@@ -18,7 +18,7 @@ macOS 14 or iOS 17 or later. No SwiftUI.
 SwiftPM (`Package.swift`):
 
 ```swift
-.package(url: "https://github.com/matguitarist/FileKit", from: "0.3.0"),
+.package(url: "https://github.com/matguitarist/FileKit", from: "0.4.0"),
 // in the app or Kit target:
 .product(name: "FileKit", package: "FileKit"),
 ```
@@ -29,7 +29,7 @@ XcodeGen (`project.yml`):
 packages:
   FileKit:
     url: https://github.com/matguitarist/FileKit
-    from: 0.3.0
+    from: 0.4.0
 targets:
   App:
     dependencies:
