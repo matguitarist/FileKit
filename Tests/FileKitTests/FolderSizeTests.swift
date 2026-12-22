@@ -51,7 +51,7 @@ import Testing
         #expect(summary.logical == 12_345)
         #expect(summary.allocated == Scratch.allocated(file))
         #expect(summary.files == 1)
-        #expect(summary.items == 0)
+        #expect(summary.items == 1)
     }
 
     @Test func itemsCountEveryEntryInside() throws {
@@ -213,5 +213,23 @@ import Testing
         #expect(every.files == 2)
         #expect(every.allocated == once.allocated * 2)
         #expect(every.items == once.items)
+    }
+
+    @Test func skippingAppliesToRootFolderItself() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let skipped = try s.folder("Containers")
+        try s.file("Containers/app/data.bin", bytes: 4_096)
+        // Even if the skipped root is unreadable, skipping returns empty without opening it.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: skipped.path)
+        let summary = try FolderSize.summary(of: skipped, options: .init(skipping: [skipped]))
+        #expect(summary == FolderSize.Summary())
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: skipped.path)
+        let sub = try FolderSize.summary(of: s.url("Containers/app"), options: .init(skipping: [skipped]))
+        #expect(sub == FolderSize.Summary())
+    }
+
+    @Test func failureConformsToLocalizedError() {
+        #expect(FolderSize.Failure.unreadable.errorDescription?.isEmpty == false)
     }
 }

@@ -182,13 +182,11 @@ struct Library: Codable, Equatable, Sendable {
         #expect(try file.load() == sample)
     }
 
-    @Test func savesAndLoadsShareOneCoderPerStyle() {
+    @Test func eachOperationUsesAFreshCoder() {
         #expect(JSONCoders.encoder(JSONFile<Library>.Dates.iso8601, pretty: true)
-                === JSONCoders.encoder(JSONFile<[String]>.Dates.iso8601, pretty: true))
-        #expect(JSONCoders.encoder(JSONFile<Library>.Dates.iso8601, pretty: true)
-                !== JSONCoders.encoder(JSONFile<Library>.Dates.iso8601, pretty: false))
+                !== JSONCoders.encoder(JSONFile<[String]>.Dates.iso8601, pretty: true))
         #expect(JSONCoders.decoder(JSONFile<Library>.Dates.secondsSince1970)
-                === JSONCoders.decoder(JSONFile<Library>.Dates.secondsSince1970))
+                !== JSONCoders.decoder(JSONFile<Library>.Dates.secondsSince1970))
     }
 
     /// Many files saved and read at once from many threads each come back whole.
@@ -210,5 +208,54 @@ struct Library: Codable, Equatable, Sendable {
             }
             try await group.waitForAll()
         }
+    }
+
+    @Test func sameSecondDamagedLoadsGetDistinctSetAsideNames() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let file = JSONFile<Library>(s.url("library.json"))
+
+        try Data("{ bad 1".utf8).write(to: file.url)
+        var firstKept: URL?
+        do { _ = try file.load(setAsideDamaged: true) } catch let d as JSONFile<Library>.Damaged { firstKept = d.keptAt }
+        let kept1 = try #require(firstKept)
+
+        try Data("{ bad 2".utf8).write(to: file.url)
+        var secondKept: URL?
+        do { _ = try file.load(setAsideDamaged: true) } catch let d as JSONFile<Library>.Damaged { secondKept = d.keptAt }
+        let kept2 = try #require(secondKept)
+
+        #expect(kept1 != kept2)
+        #expect(try String(contentsOf: kept1, encoding: .utf8) == "{ bad 1")
+        #expect(try String(contentsOf: kept2, encoding: .utf8) == "{ bad 2")
+    }
+
+    @Test func removeDeletesBrokenSymlinks() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        try s.link("library.json", to: "does-not-exist.json")
+        let file = JSONFile<Library>(s.url("library.json"))
+        #expect(!file.exists)
+        #expect(Symlink.isLink(file.url))
+        try file.remove()
+        #expect(!Symlink.isLink(file.url))
+    }
+
+    @Test func savesWithPermissionsAndKeepsBackup() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let file = JSONFile<[String]>(s.url("secrets.json"), permissions: 0o600, keepsBackup: true)
+        try file.save(["v1"])
+        let mode = try FileManager.default.attributesOfItem(atPath: file.url.path)[.posixPermissions] as? Int
+        #expect(mode == 0o600)
+        #expect(!FileManager.default.fileExists(atPath: file.backupURL.path))
+
+        try file.save(["v2"])
+        #expect(try file.load() == ["v2"])
+        #expect(try JSONFile<[String]>(file.backupURL).load() == ["v1"])
+
+        try file.save(["v3"])
+        #expect(try file.load() == ["v3"])
+        #expect(try JSONFile<[String]>(file.backupURL).load() == ["v2"])
     }
 }

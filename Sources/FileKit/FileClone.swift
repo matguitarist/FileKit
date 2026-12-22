@@ -47,7 +47,25 @@ public enum FileClone {
     /// A symbolic link at `source` itself is followed. When the clone can't be made there, `fallback` decides.
     @discardableResult
     public static func clone(_ source: URL, to target: URL, fallback: Fallback = .copy) throws -> Outcome {
-        if FileManager.default.fileExists(atPath: target.path) || isLink(target) { throw Failure.targetExists(target.path) }
+        if FileManager.default.fileExists(atPath: target.path) || Symlink.isLink(target) {
+            throw Failure.targetExists(target.path)
+        }
+        // Validate source exists (following a top-level symlink, matching clonefile(..., 0)) BEFORE creating target parents.
+        var sourceInfo = stat()
+        guard stat(source.path, &sourceInfo) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+        }
+        // When fallback is .none, verify volume compatibility and clone support BEFORE creating target parents.
+        if fallback == .none {
+            if !sameVolume(source, target) {
+                throw Failure.cannotClone(.EXDEV)
+            }
+            let ancestor = existingAncestor(of: target.deletingLastPathComponent())
+            if let caps = try? ancestor.resourceValues(forKeys: [.volumeSupportsFileCloningKey]),
+               caps.volumeSupportsFileCloning == false {
+                throw Failure.cannotClone(.ENOTSUP)
+            }
+        }
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         if clonefile(source.path, target.path, 0) == 0 { return .cloned }
         let reason = errno
@@ -76,17 +94,26 @@ public enum FileClone {
 
     /// `cloning` false copies the bytes even where a clone could be made, for tests.
     static func copy(_ source: URL, to target: URL, cloning: Bool, stop: () -> Bool, copied: (Int64) -> Void) throws {
-        if FileManager.default.fileExists(atPath: target.path) || isLink(target) { throw Failure.targetExists(target.path) }
+        if FileManager.default.fileExists(atPath: target.path) || Symlink.isLink(target) {
+            throw Failure.targetExists(target.path)
+        }
         var made = false
+        var deferredDirMetadata: [(source: URL, target: URL)] = []
         do {
             try withoutActuallyEscaping(stop) { stop in
                 try withoutActuallyEscaping(copied) { copied in
                     let watch = Watch(stop: stop, copied: copied)
-                    try copyTree(source, to: target, cloning: cloning, watch: watch, made: &made)
+                    try copyTree(source, to: target, isRoot: true, cloning: cloning, watch: watch, made: &made,
+                                 deferredDirMetadata: &deferredDirMetadata)
                 }
             }
+            // Apply directory metadata (permissions, xattrs, tags) in post-order only after the entire copy succeeds,
+            // so read-only (0o555) directories never block cleanup on failure or cancellation.
+            for pair in deferredDirMetadata {
+                _ = copyfile(pair.source.path, pair.target.path, nil, copyfile_flags_t(COPYFILE_METADATA))
+            }
         } catch {
-            if made { try? FileManager.default.removeItem(at: target) }
+            if made { removeTreeForCleanup(at: target) }
             throw error
         }
     }
@@ -98,14 +125,34 @@ public enum FileClone {
         return left.isEqual(right)
     }
 
-    static func volume(of url: URL) -> NSObject? {
+    static func existingAncestor(of url: URL) -> URL {
         var probe = url.standardizedFileURL
-        while !FileManager.default.fileExists(atPath: probe.path), probe.pathComponents.count > 1 { probe.deleteLastPathComponent() }
-        return (try? probe.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+        while !FileManager.default.fileExists(atPath: probe.path), probe.pathComponents.count > 1 {
+            probe.deleteLastPathComponent()
+        }
+        return probe.resolvingSymlinksInPath()
     }
 
-    static func isLink(_ url: URL) -> Bool {
-        (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+    static func volume(of url: URL) -> NSObject? {
+        let resolved = existingAncestor(of: url)
+        return (try? resolved.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject
+    }
+
+    /// Restores write permission on any read-only directories before removing a failed partial copy.
+    private static func removeTreeForCleanup(at url: URL) {
+        let fm = FileManager.default
+        if (try? fm.removeItem(at: url)) != nil { return }
+        if let walker = fm.enumerator(atPath: url.path) {
+            for case let rel as String in walker {
+                let path = url.appending(path: rel).path
+                var info = stat()
+                if lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR {
+                    _ = chmod(path, 0o700)
+                }
+            }
+        }
+        _ = chmod(url.path, 0o700)
+        try? fm.removeItem(at: url)
     }
 
     /// The stop flag and the progress of one `copy`, reached from copyfile's status callback.
@@ -123,20 +170,33 @@ public enum FileClone {
     }
 
     /// `made` turns true once `target` was created here, so a failure removes only what this copy made.
-    private static func copyTree(_ source: URL, to target: URL, cloning: Bool, watch: Watch, made: inout Bool) throws {
+    private static func copyTree(
+        _ source: URL,
+        to target: URL,
+        isRoot: Bool,
+        cloning: Bool,
+        watch: Watch,
+        made: inout Bool,
+        deferredDirMetadata: inout [(source: URL, target: URL)]
+    ) throws {
         if watch.stop() { throw CancellationError() }
-        let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
-        if values.isDirectory == true, values.isSymbolicLink != true {
+        var info = stat()
+        let sourcePath = source.path(percentEncoded: false)
+        guard lstat(sourcePath, &info) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+        }
+        let fileType = info.st_mode & S_IFMT
+        if fileType == S_IFDIR {
             try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
             made = true
-            let children = try FileManager.default.contentsOfDirectory(atPath: source.path).sorted()
+            let children = try FileManager.default.contentsOfDirectory(atPath: sourcePath).sorted()
             for name in children {
-                try copyTree(source.appending(path: name), to: target.appending(path: name), cloning: cloning, watch: watch,
-                             made: &made)
+                try copyTree(source.appending(path: name), to: target.appending(path: name), isRoot: false,
+                             cloning: cloning, watch: watch, made: &made, deferredDirMetadata: &deferredDirMetadata)
             }
-            // Permissions, extended attributes and tags, once the folder is full.
-            _ = copyfile(source.path, target.path, nil, copyfile_flags_t(COPYFILE_METADATA))
-        } else {
+            // Post-order: children appear before parents so parent mtime and read-only permissions apply last.
+            deferredDirMetadata.append((source, target))
+        } else if fileType == S_IFREG || fileType == S_IFLNK {
             let flags = copyfile_flags_t(COPYFILE_ALL | (cloning ? COPYFILE_CLONE : 0) | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
             watch.reported = 0
             watch.stopped = false
@@ -161,7 +221,7 @@ public enum FileClone {
             let result = withExtendedLifetime(watch) {
                 _ = copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(callback, to: UnsafeRawPointer.self))
                 _ = copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), Unmanaged.passUnretained(watch).toOpaque())
-                return copyfile(source.path, target.path, state, flags)
+                return copyfile(sourcePath, target.path(percentEncoded: false), state, flags)
             }
             guard result == 0 else {
                 let reason = errno
@@ -171,10 +231,15 @@ public enum FileClone {
                 throw POSIXError(POSIXErrorCode(rawValue: reason) ?? .EIO)
             }
             made = true
-            let size = Int64(values.fileSize ?? 0)
-            // Every file is reported (an empty one as 0), with what the pieces didn't cover yet.
-            if values.isSymbolicLink != true, size > watch.reported || watch.reported == 0 {
+            let size = Int64(info.st_size)
+            // Every regular file is reported (an empty one as 0), with what the pieces didn't cover yet.
+            if fileType == S_IFREG, size > watch.reported || watch.reported == 0 {
                 watch.copied(max(size - watch.reported, 0))
+            }
+        } else {
+            // FIFOs, sockets, and device nodes would hang or fail in copyfile: skip inside directories, reject at root.
+            if isRoot {
+                throw POSIXError(.ENOTSUP)
             }
         }
     }

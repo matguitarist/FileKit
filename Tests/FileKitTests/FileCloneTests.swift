@@ -144,4 +144,53 @@ import Testing
         #expect(FileClone.Failure.cannotClone(.EXDEV).localizedDescription == "Can't clone: Cross-device link")
         #expect("\(FileClone.Failure.cannotClone(.ENOTSUP))" == "Can't clone: Operation not supported")
     }
+
+    @Test func missingSourceDoesNotCreateTargetParentDirectories() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let nestedParent = s.url("never/made/parent")
+        #expect(throws: (any Error).self) {
+            try FileClone.clone(s.url("missing"), to: nestedParent.appending(path: "copy"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: s.url("never").path))
+    }
+
+    @Test func failedCopyCleansUpReadOnlySubdirectories() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let roDir = try s.folder("src/a-readonly")
+        try s.file("src/a-readonly/inner.txt", bytes: 8)
+        let unreadable = try s.file("src/z-unreadable.txt", bytes: 8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+
+        #expect(throws: (any Error).self) {
+            try FileClone.copy(s.url("src"), to: s.url("dst"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: s.url("dst").path))
+    }
+
+    @Test func copySkipsFifoInsideDirectoryAndRejectsRootFifo() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        try s.file("src/ok.txt", bytes: 5)
+        let pipePath = s.url("src/named.fifo").path
+        #expect(mkfifo(pipePath, 0o600) == 0)
+
+        try FileClone.copy(s.url("src"), to: s.url("dst"))
+        #expect(FileManager.default.fileExists(atPath: s.url("dst/ok.txt").path))
+        #expect(!FileManager.default.fileExists(atPath: s.url("dst/named.fifo").path))
+
+        #expect(throws: POSIXError.self) {
+            try FileClone.copy(s.url("src/named.fifo"), to: s.url("dst-fifo"))
+        }
+    }
+
+    @Test func volumeResolvesSymlinksBeforeQuerying() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let real = try s.folder("real")
+        try s.link("alias", to: "real")
+        #expect(FileClone.sameVolume(s.url("alias"), real))
+    }
 }

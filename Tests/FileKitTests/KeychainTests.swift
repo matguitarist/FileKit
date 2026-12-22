@@ -88,7 +88,8 @@ import Testing
         #expect(plain[kSecAttrAccount as String] as? String == "a")
         #expect(plain[kSecAttrSynchronizable as String] == nil)
         #expect(plain[kSecAttrAccessGroup as String] == nil)
-        #expect(Keychain(service: "s").query(nil)[kSecAttrAccount as String] == nil)
+        #expect(Keychain(service: "s").query(nil)[kSecAttrAccount as String] as? String == "")
+        #expect(Keychain(service: "s").serviceQuery()[kSecAttrAccount as String] == nil)
 
         let shared = Keychain(service: "s", synchronizable: true, accessGroup: "TEAM.group").query("a")
         #expect(shared[kSecAttrSynchronizable as String] as? Bool == true)
@@ -144,5 +145,83 @@ import Testing
         #expect(try memory.readString(for: "token") == nil)
         try memory.set("xyz", for: "token")
         #expect(try memory.readString(for: "token") == "xyz")
+    }
+
+    @Test func nilAccountDoesNotClobberNamedAccounts() throws {
+        let memory = Keychain.inMemory(service: Self.service())
+        defer { try? memory.remove(nil) }
+        try memory.set("one", for: "token-A")
+        try memory.set("two", for: "token-B")
+        try memory.set("solo", for: nil)
+        #expect(memory.string(for: "token-A") == "one")
+        #expect(memory.string(for: "token-B") == "two")
+        #expect(memory.string(for: nil) == "solo")
+        #expect(memory.contains("token-A"))
+        #expect(memory.contains(nil))
+        // Removing nil via set(nil, for: nil) removes only the account-less item, not named accounts.
+        try memory.set(nil as String?, for: nil)
+        #expect(!memory.contains(nil))
+        #expect(memory.string(for: "token-A") == "one")
+        #expect(memory.string(for: "token-B") == "two")
+        // remove(nil) removes every item under the service.
+        try memory.remove(nil)
+        #expect(!memory.contains("token-A") && !memory.contains("token-B"))
+
+        let real = Keychain(service: Self.service())
+        defer { try? real.remove(nil) }
+        try real.set("one", for: "token-A")
+        try real.set("two", for: "token-B")
+        try real.set("solo", for: nil)
+        #expect(real.string(for: "token-A") == "one")
+        #expect(real.string(for: "token-B") == "two")
+        #expect(real.string(for: nil) == "solo")
+        #expect(real.contains("token-A"))
+        #expect(real.contains(nil))
+        try real.set(nil as String?, for: nil)
+        #expect(!real.contains(nil))
+        #expect(real.string(for: "token-A") == "one")
+        #expect(real.string(for: "token-B") == "two")
+    }
+
+    @Test func accountsListsAllStoredAccountsSorted() throws {
+        let memory = Keychain.inMemory(service: Self.service())
+        defer { try? memory.remove(nil) }
+        #expect(try memory.accounts() == [])
+        try memory.set("b", for: "beta")
+        try memory.set("a", for: "alpha")
+        try memory.set("s", for: nil)
+        #expect(try memory.accounts() == ["", "alpha", "beta"])
+        try memory.remove("alpha")
+        #expect(try memory.accounts() == ["", "beta"])
+
+        let real = Keychain(service: Self.service())
+        defer { try? real.remove(nil) }
+        #expect(try real.accounts() == [])
+        try real.set("b", for: "beta")
+        try real.set("a", for: "alpha")
+        #expect(try real.accounts() == ["alpha", "beta"])
+    }
+
+    @Test func forCurrentRunUsesInMemoryWhenAppStoreIsInTmp() throws {
+        let service = Self.service()
+        let inTmp = Keychain.forCurrentRun(service: service, environment: ["APP_STORE": "/tmp/TestApp"])
+        let inPrivateTmp = Keychain.forCurrentRun(service: service, environment: ["APP_STORE": "/private/tmp/TestApp"])
+        let outside = Keychain.forCurrentRun(service: service, environment: ["APP_STORE": "/Users/someone/Library"])
+        let traversal = Keychain.forCurrentRun(service: service, environment: ["APP_STORE": "/tmp/../Users/someone"])
+        let unset = Keychain.forCurrentRun(service: service, environment: [:])
+
+        #expect(inTmp == Keychain.inMemory(service: service))
+        #expect(inPrivateTmp == Keychain.inMemory(service: service))
+        #expect(outside == Keychain(service: service))
+        #expect(traversal == Keychain(service: service))
+        #expect(unset == Keychain(service: service))
+    }
+
+    @Test func failureErrorDescriptionFormatsOSStatus() {
+        let locked = Keychain.Failure(status: errSecInteractionNotAllowed)
+        #expect(locked.isLocked)
+        #expect(locked.errorDescription?.isEmpty == false)
+        let unknown = Keychain.Failure(status: 999_999)
+        #expect(unknown.errorDescription?.isEmpty == false)
     }
 }

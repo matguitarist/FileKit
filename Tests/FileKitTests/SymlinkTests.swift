@@ -61,3 +61,30 @@ import Testing
     #expect(Symlink.resolve(scratch.url("a")) == .loop(rawTarget: "b"))
     #expect(Symlink.resolve(scratch.url("b")) == .loop(rawTarget: "a"))
 }
+
+@Test func preservesTrailingSlashRequirementAcrossChainedHops() throws {
+    let scratch = try Scratch()
+    defer { scratch.clean() }
+    try scratch.file("plain.txt", bytes: 4)
+    let dir = try scratch.folder("real-dir")
+    try scratch.link("to-file", to: "plain.txt")
+    try scratch.link("slash-to-file", to: "to-file/")
+    try scratch.link("to-dir", to: "real-dir")
+    try scratch.link("slash-to-dir", to: "to-dir/")
+
+    #expect(Symlink.resolve(scratch.url("slash-to-file")) == .broken(rawTarget: "to-file/"))
+    let expectedDir = URL(filePath: dir.standardizedFileURL.path(percentEncoded: false), directoryHint: .notDirectory)
+    #expect(Symlink.resolve(scratch.url("slash-to-dir")) == .target(expectedDir, rawTarget: "to-dir/"))
+}
+
+@Test func resolvesIntermediateSymlinksBeforeCollapsingParentDirectory() throws {
+    let scratch = try Scratch()
+    defer { scratch.clean() }
+    try scratch.folder("real/sub")
+    let sibling = try scratch.file("real/sibling.txt", bytes: 7)
+    try scratch.link("linkDir", to: "real/sub")
+    try scratch.link("hop", to: "linkDir/../sibling.txt")
+
+    let expected = URL(filePath: sibling.standardizedFileURL.path(percentEncoded: false), directoryHint: .notDirectory)
+    #expect(Symlink.resolve(scratch.url("hop")) == .target(expected, rawTarget: "linkDir/../sibling.txt"))
+}

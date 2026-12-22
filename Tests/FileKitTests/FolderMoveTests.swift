@@ -302,4 +302,89 @@ import Testing
         #expect(FolderMove.listFiles(in: moved) == before)
         #expect(!fm.fileExists(atPath: data.path))
     }
+
+    @Test func availableSpaceWalksUpForNonexistentParent() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let missing = s.url("does/not/exist/yet")
+        let space = FolderMove.availableSpace(for: missing)
+        #expect(space > 0 && space < Int64.max)
+    }
+
+    @Test func refusesCaseInsensitiveInsideItselfAndRoot() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let data = try makeData(s)
+        #expect(throws: FolderMove.Failure.insideItself) {
+            try FolderMove.move(URL(filePath: "/"), into: s.root)
+        }
+        let caseSensitive = (try? s.root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames ?? true
+        if !caseSensitive {
+            let upperParent = s.root.appending(path: "APP/NestedNew", directoryHint: .isDirectory)
+            #expect(throws: FolderMove.Failure.insideItself) {
+                try FolderMove.move(data, into: upperParent)
+            }
+            // Same folder under different casing is a no-op.
+            let upperRoot = URL(filePath: s.root.path.uppercased(), directoryHint: .isDirectory)
+            #expect(try FolderMove.move(data, into: upperRoot).path == data.path)
+        }
+    }
+
+    @Test func relativePathHandlesRootBase() {
+        #expect(FolderMove.relativePath(of: URL(filePath: "/a/b/c.txt"), in: URL(filePath: "/")) == "a/b/c.txt")
+    }
+
+    @Test func unreadableSubdirectorySurfacesFailureInStrictListing() throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let data = try makeData(s)
+        let locked = try s.folder("App/Secret")
+        try s.file("App/Secret/hidden.txt", bytes: 10)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: locked.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+        #expect(throws: FolderMove.Failure.self) {
+            try move(data, into: try s.folder("External"), copying: true)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func moveAsyncMovesWithOptionalSHA256Verification(copying: Bool) async throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        let data = try makeData(s)
+        let before = FolderMove.listFiles(in: data)
+        let target = try s.folder("External")
+        let moved = try await FolderMove.moveAsync(data, into: target, keeping: Self.database,
+                                                   alwaysCopy: copying, verifyChecksums: true)
+        #expect(moved.destination.lastPathComponent == "App")
+        #expect(moved.leftBehind.isEmpty)
+        #expect(FolderMove.listFiles(in: moved.destination) == before.filter { !Self.database.contains($0.path) })
+    }
+
+    @Test func moveAsyncStopsWhenTaskIsCancelled() async throws {
+        let s = try Scratch()
+        defer { s.clean() }
+        for index in 0..<20 { try s.file("App/f\(index).bin", bytes: 128 << 10) }
+        let target = try s.folder("External")
+        let task = Task {
+            try await FolderMove.moveAsync(s.url("App"), into: target, alwaysCopy: true)
+        }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(fm.fileExists(atPath: s.url("App/f0.bin").path))
+    }
+
+    @Test func failureProvidesLocalizedDescriptions() {
+        let cases: [FolderMove.Failure] = [
+            .destinationExists("App"),
+            .insideItself,
+            .notEnoughSpace(needed: 100, available: 50),
+            .copyFailed("disk error"),
+            .verifyFailed("a.txt"),
+        ]
+        for failure in cases {
+            #expect(failure.errorDescription?.isEmpty == false)
+        }
+    }
 }

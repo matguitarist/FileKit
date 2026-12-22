@@ -1,8 +1,10 @@
+import Darwin
 import Foundation
+import os
 
 /// How much room a file or folder takes: allocated (what the disk counts, as the Finder shows it) and logical (the
 /// bytes in the files). Hidden files count, a file with several hard links counts once, symbolic links are not
-/// followed. Safe from any thread; the async functions walk the folder off the caller's thread.
+/// followed. Safe from any thread; the async functions walk the folder off Swift's cooperative thread pool.
 public enum FolderSize {
     /// What a walk found.
     public struct Summary: Sendable, Equatable {
@@ -12,7 +14,7 @@ public enum FolderSize {
         public var logical: Int64 = 0
         /// Regular files, each hard-linked file once.
         public var files = 0
-        /// Every item inside, at every depth: files, folders, links.
+        /// Every item counted, at every depth: files, folders, links (1 for a single regular file).
         public var items = 0
 
         public init(allocated: Int64 = 0, logical: Int64 = 0, files: Int = 0, items: Int = 0) {
@@ -43,9 +45,15 @@ public enum FolderSize {
         }
     }
 
-    public enum Failure: Error, Equatable, Sendable {
+    public enum Failure: Error, LocalizedError, Equatable, Sendable {
         /// The folder itself can't be read: its size isn't known, which is not the same as zero.
         case unreadable
+
+        public var errorDescription: String? {
+            switch self {
+            case .unreadable: "Folder could not be read"
+            }
+        }
     }
 
     /// Other apps' data in ~/Library: reading it makes macOS ask the person for permission.
@@ -54,7 +62,20 @@ public enum FolderSize {
         return [library.appending(path: "Containers"), library.appending(path: "Group Containers")]
     }
 
-    // MARK: Async, off the caller's thread
+    private static let ioQueue = DispatchQueue(label: "FileKit.FolderSize.io", qos: .utility, attributes: .concurrent)
+
+    private final class CancelFlag: Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: false)
+        var isCancelled: Bool { state.withLock { $0 } }
+        func cancel() { state.withLock { $0 = true } }
+    }
+
+    private struct DeviceInode: Hashable {
+        let dev: dev_t
+        let ino: ino_t
+    }
+
+    // MARK: Async, off Swift's cooperative thread pool
 
     /// Allocated bytes, as the Finder shows them. 0 when it can't be read or the task is cancelled.
     public static func allocated(of url: URL, options: Options = Options()) async -> Int64 {
@@ -66,66 +87,158 @@ public enum FolderSize {
         (try? await measure(url, options: options).logical) ?? 0
     }
 
-    /// Both sizes and the counts. Throws `Failure.unreadable` when the folder can't be read, and
-    /// `CancellationError` when the task is cancelled.
+    /// Both sizes and the counts. Runs on a dedicated I/O queue off Swift's cooperative thread pool. Throws
+    /// `Failure.unreadable` when the folder can't be read, and `CancellationError` when the task is cancelled.
     public static func measure(_ url: URL, options: Options = Options()) async throws -> Summary {
-        let walk = Task.detached(priority: .utility) { try summary(of: url, options: options) }
-        return try await withTaskCancellationHandler { try await walk.value } onCancel: { walk.cancel() }
+        if Task.isCancelled { throw CancellationError() }
+        let flag = CancelFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                ioQueue.async {
+                    do {
+                        let result = try summary(of: url, options: options, isCancelled: { flag.isCancelled })
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            flag.cancel()
+        }
     }
 
     // MARK: Sync, for code already off the main thread
 
     /// Both sizes and the counts, on this thread. Stops with `CancellationError` when the current task is cancelled.
     public static func summary(of url: URL, options: Options = Options()) throws -> Summary {
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey,
-                                         .fileAllocatedSizeKey, .fileSizeKey, .linkCountKey, .fileIdentifierKey,
-                                         .volumeIdentifierKey]
-        guard let top = try? url.resourceValues(forKeys: keys) else { throw Failure.unreadable }
+        try summary(of: url, options: options, isCancelled: { Task.isCancelled })
+    }
+
+    private static func summary(of url: URL, options: Options, isCancelled: () -> Bool) throws -> Summary {
+        if isCancelled() { throw CancellationError() }
+
+        let walkRoot = normalizedRootPath(url)
+        var topStat = stat()
+        guard lstat(walkRoot, &topStat) == 0 else { throw Failure.unreadable }
+        let topType = topStat.st_mode & S_IFMT
+
         var result = Summary()
-        if top.isSymbolicLink == true { return result }
-        var linked = HardLinks()
-        guard top.isDirectory == true else {
-            add(top, to: &result, linked: &linked, everyLink: options.countsEveryLink)
+        if topType == S_IFLNK { return result }
+        if topType != S_IFDIR {
+            result.items = 1
+            if topType == S_IFREG {
+                result.files = 1
+                result.allocated = Int64(topStat.st_blocks) * 512
+                result.logical = Int64(topStat.st_size)
+            }
             return result
         }
-        // The enumerator would skip a folder it can't open and answer zero.
-        guard let handle = opendir(url.path) else { throw Failure.unreadable }
-        closedir(handle)
 
         let skipped = Set(options.skipping.map(\.fileKitPath))
-        // Resolved once: a folder found inside is the resolved root plus its path below it, since the walk doesn't
-        // follow links. Resolving every folder's path again costs a system call per component.
-        let walked = walkedPrefix(url)
-        let resolved = skipped.isEmpty ? "" : url.fileKitPath + "/"
-        let volume = top.volumeIdentifier as? NSObject
-        guard let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: [],
-                                                          errorHandler: { _, _ in true }) else { return result }
-        var count = 0
-        while let item = walker.nextObject() as? URL {
-            count += 1
-            if count % 256 == 0, Task.isCancelled { throw CancellationError() }
-            guard let values = try? item.resourceValues(forKeys: keys) else { continue }
-            let isFolder = values.isDirectory == true && values.isSymbolicLink != true
-            if walker.level == 1, options.excluding.contains(item.lastPathComponent) {
-                // skipDescendants after a file would skip the last folder seen instead.
-                if isFolder { walker.skipDescendants() }
+        let resolvedRoot = skipped.isEmpty ? "" : url.fileKitPath
+        if !skipped.isEmpty,
+           skipped.contains(resolvedRoot) || skipped.contains(where: { resolvedRoot.hasPrefix($0 + "/") }) {
+            return result
+        }
+
+        // Verify the root directory itself can be opened; otherwise report unreadable rather than zero.
+        guard let handle = opendir(walkRoot) else { throw Failure.unreadable }
+        closedir(handle)
+
+        guard let cRoot = strdup(walkRoot) else { throw Failure.unreadable }
+        defer { free(cRoot) }
+        var paths: [UnsafeMutablePointer<CChar>?] = [cRoot, nil]
+        let ftsFlags = FTS_PHYSICAL | FTS_NOCHDIR | (options.staysOnVolume ? FTS_XDEV : 0)
+        guard let fts = paths.withUnsafeMutableBufferPointer({ buf in
+            fts_open(buf.baseAddress, ftsFlags, nil)
+        }) else {
+            throw Failure.unreadable
+        }
+        defer { _ = fts_close(fts) }
+
+        let walkPrefix = walkRoot == "/" ? "/" : walkRoot + "/"
+        let resolvedPrefix = resolvedRoot == "/" ? "/" : resolvedRoot + "/"
+        let rootDev = topStat.st_dev
+        let hasExcluding = !options.excluding.isEmpty
+        let hasSkipping = !skipped.isEmpty
+        var seenHardLinks: Set<DeviceInode> = []
+        var visited = 0
+
+        while let entry = fts_read(fts) {
+            visited += 1
+            if visited & 0xFF == 0, isCancelled() { throw CancellationError() }
+
+            let info = Int32(entry.pointee.fts_info)
+            let level = entry.pointee.fts_level
+
+            if level == 0 {
+                if info == FTS_DNR || info == FTS_ERR || info == FTS_NS {
+                    throw Failure.unreadable
+                }
                 continue
             }
-            if isFolder {
-                if !skipped.isEmpty, skipped.contains(Self.resolvedPath(of: item, walked: walked, resolved: resolved)) {
-                    walker.skipDescendants()
-                    continue
+
+            if info == FTS_DP || info == FTS_DOT { continue }
+            if info == FTS_ERR || info == FTS_NS { continue }
+
+            let isDir = (info == FTS_D || info == FTS_DNR)
+
+            if level == 1, hasExcluding, let pathPtr = entry.pointee.fts_path {
+                let pathLen = Int(entry.pointee.fts_pathlen)
+                let nameLen = Int(entry.pointee.fts_namelen)
+                let name: String
+                if pathLen >= nameLen {
+                    name = String(decoding: UnsafeRawBufferPointer(start: pathPtr.advanced(by: pathLen - nameLen), count: nameLen), as: UTF8.self)
+                } else {
+                    name = URL(filePath: String(cString: pathPtr)).lastPathComponent
                 }
-                if options.staysOnVolume, let volume, let other = values.volumeIdentifier as? NSObject, !volume.isEqual(other) {
-                    walker.skipDescendants()
+                if options.excluding.contains(name) {
+                    if info == FTS_D { _ = fts_set(fts, entry, FTS_SKIP) }
                     continue
                 }
             }
+
+            if isDir {
+                if hasSkipping, let pathPtr = entry.pointee.fts_path {
+                    let entryPath = String(cString: pathPtr)
+                    let resolvedEntry = entryPath.hasPrefix(walkPrefix)
+                        ? resolvedPrefix + entryPath.dropFirst(walkPrefix.count)
+                        : URL(filePath: entryPath).fileKitPath
+                    if skipped.contains(resolvedEntry) {
+                        if info == FTS_D { _ = fts_set(fts, entry, FTS_SKIP) }
+                        continue
+                    }
+                }
+                if options.staysOnVolume, let st = entry.pointee.fts_statp, st.pointee.st_dev != rootDev {
+                    if info == FTS_D { _ = fts_set(fts, entry, FTS_SKIP) }
+                    continue
+                }
+                result.items += 1
+                continue
+            }
+
             result.items += 1
-            add(values, to: &result, linked: &linked, everyLink: options.countsEveryLink)
+            if info == FTS_F, let st = entry.pointee.fts_statp {
+                if !options.countsEveryLink, st.pointee.st_nlink > 1 {
+                    if !seenHardLinks.insert(DeviceInode(dev: st.pointee.st_dev, ino: st.pointee.st_ino)).inserted {
+                        continue
+                    }
+                }
+                result.files += 1
+                result.allocated += Int64(st.pointee.st_blocks) * 512
+                result.logical += Int64(st.pointee.st_size)
+            }
         }
-        if Task.isCancelled { throw CancellationError() }
+
+        if isCancelled() { throw CancellationError() }
         return result
+    }
+
+    private static func normalizedRootPath(_ url: URL) -> String {
+        var path = url.standardizedFileURL.path(percentEncoded: false)
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        return path
     }
 
     /// What the path of everything found walking `url` starts with.
@@ -138,17 +251,6 @@ public enum FolderSize {
         let path = item.standardizedFileURL.path(percentEncoded: false).replacing(/\/$/, with: "")
         guard path.hasPrefix(walked) else { return item.fileKitPath }
         return resolved + path.dropFirst(walked.count)
-    }
-
-    private static func add(_ values: URLResourceValues, to result: inout Summary, linked: inout HardLinks,
-                            everyLink: Bool) {
-        guard values.isRegularFile == true, values.isSymbolicLink != true else { return }
-        // A file with several names counts the first time only.
-        if !everyLink, (values.linkCount ?? 1) > 1, let id = values.fileIdentifier,
-           !linked.firstTime(volume: values.volumeIdentifier as? NSObject, id: id) { return }
-        result.files += 1
-        result.allocated += Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0)
-        result.logical += Int64(values.fileSize ?? 0)
     }
 }
 

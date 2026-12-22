@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A Codable value kept in one JSON file: read whole, written whole and atomically, so a crash mid-write leaves the
@@ -34,21 +35,47 @@ public struct JSONFile<Value: Codable>: Sendable {
     public var dates: Dates
     /// Indented with sorted keys, so a diff of two versions is readable. False writes one compact line.
     public var pretty: Bool
+    /// Optional POSIX permissions (for example `0o600`) applied when saving.
+    public var permissions: Int?
+    #if os(iOS)
+    /// Optional iOS file-protection class applied when saving.
+    public var fileProtection: FileProtectionType?
+    #endif
+    /// When true, saving copies the existing file to `<file>.bak` before replacing it.
+    public var keepsBackup: Bool
 
-    public init(_ url: URL, dates: Dates = .iso8601, pretty: Bool = true) {
+    #if os(iOS)
+    public init(_ url: URL, dates: Dates = .iso8601, pretty: Bool = true, permissions: Int? = nil,
+                fileProtection: FileProtectionType? = nil, keepsBackup: Bool = false) {
         self.url = url
         self.dates = dates
         self.pretty = pretty
+        self.permissions = permissions
+        self.fileProtection = fileProtection
+        self.keepsBackup = keepsBackup
     }
+    #else
+    public init(_ url: URL, dates: Dates = .iso8601, pretty: Bool = true, permissions: Int? = nil,
+                keepsBackup: Bool = false) {
+        self.url = url
+        self.dates = dates
+        self.pretty = pretty
+        self.permissions = permissions
+        self.keepsBackup = keepsBackup
+    }
+    #endif
 
     public var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    /// Location of the last known-good backup written when `keepsBackup` is true (`<file>.bak`).
+    public var backupURL: URL { url.appendingPathExtension("bak") }
 
     /// The value, or nil when there is no file yet. Throws `Damaged` when the file can't be read as the value
     /// (`cause` `.notTheValue`) or can't be read at all (`.unreadable`: no permission, a folder in its place); with
     /// `setAsideDamaged` the file is first renamed to "<name> (damaged <date>).json" beside it, so the next save
     /// can't write over it.
     public func load(setAsideDamaged: Bool = false) throws -> Value? {
-        guard exists || isLink else { return nil }
+        guard exists || Symlink.isLink(url) else { return nil }
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -62,16 +89,34 @@ public struct JSONFile<Value: Codable>: Sendable {
         }
     }
 
-    private var isLink: Bool { (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil }
-
     private func damaged(_ cause: Damaged.Cause, _ error: any Error, setAside: Bool) -> Damaged {
         var kept: URL?
         if setAside {
             let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false)
                 .timeSeparator(.omitted).dateTimeSeparator(.space))
-            let name = url.deletingPathExtension().lastPathComponent + " (damaged \(stamp))"
-            let target = url.deletingLastPathComponent().appending(path: name).appendingPathExtension(url.pathExtension)
-            if (try? FileManager.default.moveItem(at: url, to: target)) != nil { kept = target }
+            let stem = url.deletingPathExtension().lastPathComponent
+            let ext = url.pathExtension
+            let dir = url.deletingLastPathComponent()
+            let fm = FileManager.default
+            for attempt in 1...100 {
+                let suffix = attempt == 1 ? "" : " \(attempt)"
+                let name = "\(stem) (damaged \(stamp)\(suffix))"
+                let target = ext.isEmpty
+                    ? dir.appending(path: name)
+                    : dir.appending(path: name).appendingPathExtension(ext)
+                if fm.fileExists(atPath: target.path) || Symlink.isLink(target) { continue }
+                if (try? fm.moveItem(at: url, to: target)) != nil {
+                    kept = target
+                    break
+                }
+            }
+            if kept == nil {
+                let name = "\(stem) (damaged \(stamp) \(UUID().uuidString.prefix(8)))"
+                let target = ext.isEmpty
+                    ? dir.appending(path: name)
+                    : dir.appending(path: name).appendingPathExtension(ext)
+                if (try? fm.moveItem(at: url, to: target)) != nil { kept = target }
+            }
         }
         return Damaged(url: url, keptAt: kept, reason: Self.describe(error), cause: cause)
     }
@@ -84,20 +129,74 @@ public struct JSONFile<Value: Codable>: Sendable {
     /// Writes the value atomically, making the folder when needed.
     public func save(_ value: Value) throws {
         let data = try JSONCoders.encoder(dates, pretty: pretty).encode(value)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
+        let dir = url.deletingLastPathComponent()
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        if keepsBackup, exists {
+            let backup = backupURL
+            let tempBackup = dir.appending(path: ".\(backup.lastPathComponent)-\(UUID().uuidString).tmp")
+            do {
+                try fm.copyItem(at: url, to: tempBackup)
+                guard rename(tempBackup.path, backup.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            } catch {
+                try? fm.removeItem(at: tempBackup)
+                throw error
+            }
+        }
+
+        if let permissions {
+            let temp = dir.appending(path: ".\(url.lastPathComponent)-\(UUID().uuidString).tmp")
+            var attrs: [FileAttributeKey: Any] = [.posixPermissions: permissions]
+            #if os(iOS)
+            if let fileProtection { attrs[.protectionKey] = fileProtection }
+            #endif
+            guard fm.createFile(atPath: temp.path, contents: data, attributes: attrs) else {
+                throw POSIXError(.EIO)
+            }
+            do {
+                try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: temp.path)
+                guard rename(temp.path, url.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            } catch {
+                try? fm.removeItem(at: temp)
+                throw error
+            }
+        } else {
+            var options: Data.WritingOptions = [.atomic]
+            #if os(iOS)
+            if let fileProtection {
+                switch fileProtection {
+                case .none: options.insert(.noFileProtection)
+                case .complete: options.insert(.completeFileProtection)
+                case .completeUnlessOpen: options.insert(.completeFileProtectionUnlessOpen)
+                case .completeUntilFirstUserAuthentication: options.insert(.completeFileProtectionUntilFirstUserAuthentication)
+                default: break
+                }
+            }
+            #endif
+            try data.write(to: url, options: options)
+            #if os(iOS)
+            if let fileProtection {
+                try fm.setAttributes([.protectionKey: fileProtection], ofItemAtPath: url.path)
+            }
+            #endif
+        }
     }
 
-    /// Deletes the file; nothing happens when there is none.
+    /// Deletes the file (or a broken symbolic link at `url`); nothing happens when there is none.
     public func remove() throws {
-        guard exists else { return }
+        guard exists || Symlink.isLink(url) else { return }
         try FileManager.default.removeItem(at: url)
     }
 
-    /// A new encoder set up like the file's, for the app to use or change; the file's own saves use a shared one.
+    /// A new encoder set up like the file's, for the app to use or change.
     public var encoder: JSONEncoder { JSONCoders.makeEncoder(dates, pretty: pretty) }
 
-    /// A new decoder set up like the file's, for the app to use or change; the file's own loads use a shared one.
+    /// A new decoder set up like the file's, for the app to use or change.
     public var decoder: JSONDecoder { JSONCoders.makeDecoder(dates) }
 
     private static func describe(_ error: any Error) -> String {
@@ -112,34 +211,15 @@ public struct JSONFile<Value: Codable>: Sendable {
     }
 }
 
-/// One encoder per style and one decoder per date style, made once and shared by every `JSONFile` instead of built
-/// on every save and load. Their settings never change after they are made, and
-/// JSONEncoder and JSONDecoder encode and decode from any thread at once.
+/// Builds fresh `JSONEncoder` and `JSONDecoder` instances per operation so non-`Sendable` coders are never shared
+/// across threads.
 enum JSONCoders {
-    private struct Shared: @unchecked Sendable {
-        let encoders: [Int: JSONEncoder]
-        let decoders: [Int: JSONDecoder]
-    }
-
-    private static let styles: [JSONFile<Int>.Dates] = [.iso8601, .foundation, .secondsSince1970]
-
-    private static let shared = Shared(
-        encoders: Dictionary(uniqueKeysWithValues: styles.flatMap { dates in
-            [true, false].map { pretty in (key(dates, pretty: pretty), makeEncoder(dates, pretty: pretty)) }
-        }),
-        decoders: Dictionary(uniqueKeysWithValues: styles.map { (key($0, pretty: false), makeDecoder($0)) }))
-
-    private static func key<V>(_ dates: JSONFile<V>.Dates, pretty: Bool) -> Int {
-        let base = switch dates { case .iso8601: 0; case .foundation: 2; case .secondsSince1970: 4 }
-        return base + (pretty ? 1 : 0)
-    }
-
     static func encoder<V>(_ dates: JSONFile<V>.Dates, pretty: Bool) -> JSONEncoder {
-        shared.encoders[key(dates, pretty: pretty)]!
+        makeEncoder(dates, pretty: pretty)
     }
 
     static func decoder<V>(_ dates: JSONFile<V>.Dates) -> JSONDecoder {
-        shared.decoders[key(dates, pretty: false)]!
+        makeDecoder(dates)
     }
 
     static func makeEncoder<V>(_ dates: JSONFile<V>.Dates, pretty: Bool) -> JSONEncoder {

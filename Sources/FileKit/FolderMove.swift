@@ -1,15 +1,18 @@
+import CryptoKit
+import Darwin
 import Foundation
+import os
 
 /// Moves an app's data folder somewhere else, such as an external drive, without ever losing data.
 ///
 /// Same disk: each item is renamed, and the renames are undone if one fails. Another disk: everything is copied into
-/// a hidden staging folder beside the destination, checked file by file (sizes, and where each link points), and
-/// only then put in place and deleted from the old folder. If anything fails before the old items are deleted, the
-/// old folder stays as it was and nothing is left at the destination.
+/// a hidden staging folder beside the destination, checked file by file (sizes, where each link points, and optionally
+/// SHA-256 digests), and only then put in place and deleted from the old folder. If anything fails before the old
+/// items are deleted, the old folder stays as it was and nothing is left at the destination.
 ///
-/// Synchronous and slow on another disk: call it off the main thread. Safe from any thread.
+/// Synchronous and slow on another disk: call `moveAsync` (or run off the main thread). Safe from any thread.
 public enum FolderMove {
-    public enum Failure: Error, Equatable, Sendable {
+    public enum Failure: Error, LocalizedError, Equatable, Sendable {
         /// The chosen folder already has an item of that name where the data would go (a path relative to it).
         case destinationExists(String)
         /// The chosen folder is the data folder or inside it.
@@ -19,6 +22,16 @@ public enum FolderMove {
         case copyFailed(String)
         /// A copied file doesn't match the original (its path relative to the folder); the old folder is unchanged.
         case verifyFailed(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .destinationExists(let path): "Destination already exists: \(path)"
+            case .insideItself: "Cannot move a folder into itself"
+            case .notEnoughSpace(let needed, let available): "Not enough disk space (need \(needed) bytes, \(available) available)"
+            case .copyFailed(let reason): "Copy failed: \(reason)"
+            case .verifyFailed(let path): "Verification failed: \(path)"
+            }
+        }
     }
 
     /// Where the data went, and what couldn't be deleted from the old folder.
@@ -51,21 +64,80 @@ public enum FolderMove {
         }
     }
 
+    private static let ioQueue = DispatchQueue(label: "FileKit.FolderMove.io", qos: .utility, attributes: .concurrent)
+
+    private final class StopFlag: Sendable {
+        private let state = OSAllocatedUnfairLock(initialState: false)
+        var isStopped: Bool { state.withLock { $0 } }
+        func stop() { state.withLock { $0 = true } }
+    }
+
+    // MARK: Async, off Swift's cooperative thread pool
+
+    /// Moves `source` into `parent` on a dedicated I/O queue off Swift's cooperative thread pool. Cancelling the
+    /// enclosing task stops the move and throws `CancellationError`, leaving `source` intact with nothing left at the
+    /// destination. Set `verifyChecksums` to verify SHA-256 digests of every copied file across volumes.
+    @discardableResult
+    public static func moveAsync(
+        _ source: URL,
+        into parent: URL,
+        keeping: Set<String> = [],
+        verifyChecksums: Bool = false,
+        progress: (@Sendable (Int64, Int64) -> Void)? = nil
+    ) async throws -> Moved {
+        try await moveAsync(source, into: parent, keeping: keeping, alwaysCopy: false,
+                            verifyChecksums: verifyChecksums, progress: progress)
+    }
+
+    static func moveAsync(
+        _ source: URL,
+        into parent: URL,
+        keeping: Set<String> = [],
+        alwaysCopy: Bool,
+        verifyChecksums: Bool = false,
+        progress: (@Sendable (Int64, Int64) -> Void)? = nil
+    ) async throws -> Moved {
+        if Task.isCancelled { throw CancellationError() }
+        let stopFlag = StopFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                ioQueue.async {
+                    do {
+                        let moved = try move(source, into: parent, keeping: keeping, alwaysCopy: alwaysCopy,
+                                             verifyChecksums: verifyChecksums,
+                                             stop: { stopFlag.isStopped }, progress: progress)
+                        continuation.resume(returning: moved)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            stopFlag.stop()
+        }
+    }
+
+    // MARK: Synchronous
+
     /// Moves `source` into `parent`, keeping its name, and returns the new location. Top-level items named in
     /// `keeping` stay where they are (a database the app has open, see `databaseFiles`). The new folder may already
     /// exist (moving back into the default folder that kept the database) as long as none of the moved items is in
     /// it. `progress` gets (bytes done, bytes in all) from this thread.
     @discardableResult
     public static func move(_ source: URL, into parent: URL, keeping: Set<String> = [],
+                            verifyChecksums: Bool = false,
                             progress: (@Sendable (Int64, Int64) -> Void)? = nil) throws(Failure) -> URL {
-        try move(source, into: parent, keeping: keeping, alwaysCopy: false, progress: progress).destination
+        try move(source, into: parent, keeping: keeping, alwaysCopy: false,
+                 verifyChecksums: verifyChecksums, progress: progress).destination
     }
 
     /// `move(_:into:keeping:progress:)`, also saying which old items couldn't be deleted once the copy was in place
     /// (`Moved.leftBehind`), so the app can tell the person a stale copy is still taking space.
     public static func moveReporting(_ source: URL, into parent: URL, keeping: Set<String> = [],
+                                     verifyChecksums: Bool = false,
                                      progress: (@Sendable (Int64, Int64) -> Void)? = nil) throws(Failure) -> Moved {
-        try move(source, into: parent, keeping: keeping, alwaysCopy: false, progress: progress)
+        try move(source, into: parent, keeping: keeping, alwaysCopy: false,
+                 verifyChecksums: verifyChecksums, progress: progress)
     }
 
     /// `move(_:into:keeping:progress:)` with a stop flag, asked on this thread between renames, while copying (within
@@ -73,22 +145,28 @@ public enum FolderMove {
     /// Stopped, it throws `CancellationError` and the old folder is as it was, with nothing left at the destination;
     /// once the checked copy is put in place the move finishes. Other failures throw `Failure`.
     @discardableResult
-    public static func move(_ source: URL, into parent: URL, keeping: Set<String> = [], stop: () -> Bool,
+    public static func move(_ source: URL, into parent: URL, keeping: Set<String> = [],
+                            verifyChecksums: Bool = false, stop: () -> Bool,
                             progress: (@Sendable (Int64, Int64) -> Void)? = nil) throws -> URL {
-        try move(source, into: parent, keeping: keeping, alwaysCopy: false, stop: stop, progress: progress).destination
+        try move(source, into: parent, keeping: keeping, alwaysCopy: false,
+                 verifyChecksums: verifyChecksums, stop: stop, progress: progress).destination
     }
 
     /// `moveReporting(_:into:keeping:progress:)` with a stop flag, as `move(_:into:keeping:stop:progress:)`.
-    public static func moveReporting(_ source: URL, into parent: URL, keeping: Set<String> = [], stop: () -> Bool,
+    public static func moveReporting(_ source: URL, into parent: URL, keeping: Set<String> = [],
+                                     verifyChecksums: Bool = false, stop: () -> Bool,
                                      progress: (@Sendable (Int64, Int64) -> Void)? = nil) throws -> Moved {
-        try move(source, into: parent, keeping: keeping, alwaysCopy: false, stop: stop, progress: progress)
+        try move(source, into: parent, keeping: keeping, alwaysCopy: false,
+                 verifyChecksums: verifyChecksums, stop: stop, progress: progress)
     }
 
     /// `alwaysCopy` takes the other-disk path on one disk, for tests.
     static func move(_ source: URL, into parent: URL, keeping: Set<String>, alwaysCopy: Bool,
+                     verifyChecksums: Bool = false,
                      progress: (@Sendable (Int64, Int64) -> Void)?) throws(Failure) -> Moved {
         do {
-            return try move(source, into: parent, keeping: keeping, alwaysCopy: alwaysCopy, stop: { false }, progress: progress)
+            return try move(source, into: parent, keeping: keeping, alwaysCopy: alwaysCopy,
+                            verifyChecksums: verifyChecksums, stop: { false }, progress: progress)
         } catch let failure as Failure {
             throw failure
         } catch {
@@ -98,29 +176,38 @@ public enum FolderMove {
     }
 
     /// Throws `Failure`, or `CancellationError` when `stop` says so before the copy is put in place.
-    static func move(_ source: URL, into parent: URL, keeping: Set<String>, alwaysCopy: Bool, stop: () -> Bool,
+    static func move(_ source: URL, into parent: URL, keeping: Set<String>, alwaysCopy: Bool,
+                     verifyChecksums: Bool = false, stop: () -> Bool,
                      progress: (@Sendable (Int64, Int64) -> Void)?) throws -> Moved {
         let fm = FileManager.default
         let source = source.standardizedFileURL.resolvingSymlinksInPath()
         let parent = parent.standardizedFileURL.resolvingSymlinksInPath()
         let destination = parent.appending(path: source.lastPathComponent, directoryHint: .isDirectory)
-        if parent.path == source.path || parent.path.hasPrefix(source.path + "/") { throw Failure.insideItself }
-        if destination.path == source.path { return Moved(destination: source) }
+
+        let caseInsensitive = isCaseInsensitiveComparison(source: source, parent: parent)
+        let normSource = realPathForCompare(source, caseInsensitive: caseInsensitive)
+        let normParent = realPathForCompare(parent, caseInsensitive: caseInsensitive)
+        let normDestination = realPathForCompare(destination, caseInsensitive: caseInsensitive)
+
+        if normSource == "/" || normParent == normSource || normParent.hasPrefix(normSource + "/") {
+            throw Failure.insideItself
+        }
+        if normDestination == normSource { return Moved(destination: source) }
 
         // A folder that can't be listed is not an empty one: moving "nothing" would report success and leave the data.
         let listed: [String]
         do { listed = try fm.contentsOfDirectory(atPath: source.path) } catch { throw Failure.copyFailed(error.localizedDescription) }
         let items = listed.filter { !keeping.contains($0) }.sorted()
         var isFolder: ObjCBool = false
-        if fm.fileExists(atPath: destination.path, isDirectory: &isFolder) || FileClone.isLink(destination) {
-            guard isFolder.boolValue, !FileClone.isLink(destination) else { throw Failure.destinationExists(source.lastPathComponent) }
+        if fm.fileExists(atPath: destination.path, isDirectory: &isFolder) || Symlink.isLink(destination) {
+            guard isFolder.boolValue, !Symlink.isLink(destination) else { throw Failure.destinationExists(source.lastPathComponent) }
             if let clash = items.first(where: { fm.fileExists(atPath: destination.appending(path: $0).path)
-                                                || FileClone.isLink(destination.appending(path: $0)) }) {
+                                                || Symlink.isLink(destination.appending(path: $0)) }) {
                 throw Failure.destinationExists(source.lastPathComponent + "/" + clash)
             }
         }
 
-        let files = listFiles(in: source, excluding: keeping)
+        let files = try listFilesStrict(in: source, excluding: keeping)
         let total = files.reduce(Int64(0)) { $0 + $1.size }
         if stop() { throw CancellationError() }
         progress?(0, total)
@@ -141,10 +228,7 @@ public enum FolderMove {
             return Moved(destination: destination)
         }
 
-        let space = try? parent.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
-                                                         .volumeAvailableCapacityKey])
-        let available = availableSpace(important: space?.volumeAvailableCapacityForImportantUsage,
-                                       plain: space?.volumeAvailableCapacity)
+        let available = availableSpace(for: parent)
         if available < total { throw Failure.notEnoughSpace(needed: total, available: available) }
 
         // A name of our own, so nothing the person keeps there is ever replaced.
@@ -164,10 +248,37 @@ public enum FolderMove {
             if error is CancellationError { throw error }
             throw Failure.copyFailed(error.localizedDescription)
         }
-        let copied = Dictionary(listFiles(in: staging).map { ($0.path, $0) }) { first, _ in first }
-        for file in files where copied[file.path] != file {
+        let copiedList: [File]
+        do {
+            copiedList = try listFilesStrict(in: staging)
+        } catch {
             try? fm.removeItem(at: staging)
-            throw Failure.verifyFailed(file.path)
+            throw error
+        }
+        let copied = Dictionary(copiedList.map { ($0.path, $0) }) { first, _ in first }
+        for file in files {
+            guard copied[file.path] == file else {
+                try? fm.removeItem(at: staging)
+                throw Failure.verifyFailed(file.path)
+            }
+            if verifyChecksums, file.link == nil {
+                do {
+                    let origHash = try sha256(of: source.appending(path: file.path), stop: stop)
+                    let copyHash = try sha256(of: staging.appending(path: file.path), stop: stop)
+                    guard origHash == copyHash else {
+                        try? fm.removeItem(at: staging)
+                        throw Failure.verifyFailed(file.path)
+                    }
+                } catch is CancellationError {
+                    try? fm.removeItem(at: staging)
+                    throw CancellationError()
+                } catch let failure as Failure {
+                    throw failure
+                } catch {
+                    try? fm.removeItem(at: staging)
+                    throw Failure.verifyFailed(file.path)
+                }
+            }
         }
         // The last moment to stop: from here the checked copy is put in place and the move finishes.
         if stop() {
@@ -191,7 +302,7 @@ public enum FolderMove {
         for item in items {
             let old = source.appending(path: item)
             do { try fm.removeItem(at: old) } catch {
-                if fm.fileExists(atPath: old.path) || FileClone.isLink(old) { leftBehind.append(item) }
+                if fm.fileExists(atPath: old.path) || Symlink.isLink(old) { leftBehind.append(item) }
             }
         }
         removeIfEmpty(source)
@@ -210,24 +321,57 @@ public enum FolderMove {
     /// Every regular file and symbolic link under `folder`, with paths relative to it, sorted, leaving out the
     /// top-level items named in `excluding`. Links are listed, not followed.
     public static func listFiles(in folder: URL, excluding: Set<String> = []) -> [File] {
+        (try? listFilesStrict(in: folder, excluding: excluding, ignoreErrors: true)) ?? []
+    }
+
+    /// Strict file listing that surfaces unreadable directories or entries as `Failure.copyFailed`.
+    static func listFilesStrict(in folder: URL, excluding: Set<String> = [], ignoreErrors: Bool = false) throws(Failure) -> [File] {
         let base = folder.standardizedFileURL.resolvingSymlinksInPath()
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .fileSizeKey]
-        guard let walker = FileManager.default.enumerator(at: base, includingPropertiesForKeys: Array(keys)) else { return [] }
+        let fm = FileManager.default
+        var enumError: (any Error)?
+        guard let walker = fm.enumerator(
+            at: base,
+            includingPropertiesForKeys: Array(keys),
+            options: [],
+            errorHandler: { _, error in
+                if ignoreErrors { return true }
+                enumError = error
+                return false
+            }
+        ) else {
+            if ignoreErrors { return [] }
+            throw .copyFailed("Cannot enumerate \(base.path)")
+        }
         var files: [File] = []
         for case let url as URL in walker {
             let relative = relativePath(of: url, in: base)
-            guard let values = try? url.resourceValues(forKeys: keys) else { continue }
+            let values: URLResourceValues
+            do {
+                values = try url.resourceValues(forKeys: keys)
+            } catch {
+                if ignoreErrors { continue }
+                throw .copyFailed(error.localizedDescription)
+            }
             if walker.level == 1, excluding.contains(relative) {
                 // skipDescendants after a file would skip the last folder seen instead.
                 if values.isDirectory == true, values.isSymbolicLink != true { walker.skipDescendants() }
                 continue
             }
             if values.isSymbolicLink == true {
-                let target = (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) ?? ""
+                let target: String
+                do {
+                    target = try fm.destinationOfSymbolicLink(atPath: url.path)
+                } catch {
+                    if ignoreErrors { target = "" } else { throw .copyFailed(error.localizedDescription) }
+                }
                 files.append(File(path: relative, size: 0, link: target))
             } else if values.isRegularFile == true {
                 files.append(File(path: relative, size: Int64(values.fileSize ?? 0)))
             }
+        }
+        if let enumError {
+            throw .copyFailed(enumError.localizedDescription)
         }
         return files.sorted { $0.path < $1.path }
     }
@@ -237,6 +381,15 @@ public enum FolderMove {
         listFiles(in: folder, excluding: excluding).reduce(0) { $0 + $1.size }
     }
 
+    /// Available bytes on the volume hosting `url`, walking up to the nearest existing ancestor if `url` doesn't exist yet.
+    static func availableSpace(for url: URL) -> Int64 {
+        let ancestor = FileClone.existingAncestor(of: url)
+        let space = try? ancestor.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                           .volumeAvailableCapacityKey])
+        return availableSpace(important: space?.volumeAvailableCapacityForImportantUsage,
+                              plain: space?.volumeAvailableCapacity)
+    }
+
     /// Free bytes for the copy. "Important usage" counts space macOS can free too, but some disks (external, network,
     /// not APFS) read 0 or nothing there: then the plain free space. Neither known: don't refuse (a copy that runs out
     /// of space fails and leaves the old folder as it was).
@@ -244,6 +397,50 @@ public enum FolderMove {
         if let important, important > 0 { return important }
         if let plain { return Int64(plain) }
         return .max
+    }
+
+    /// Resolves symlinks and on-disk canonical case via `realpath` on the nearest existing ancestor, then appends any
+    /// nonexistent tail components, for accurate containment and same-folder comparisons (including case-insensitive APFS).
+    private static func realPathForCompare(_ url: URL, caseInsensitive: Bool) -> String {
+        let fm = FileManager.default
+        var probe = url.standardizedFileURL
+        var tail: [String] = []
+        while !fm.fileExists(atPath: probe.path), probe.pathComponents.count > 1 {
+            tail.append(probe.lastPathComponent)
+            probe.deleteLastPathComponent()
+        }
+        var base: String
+        if let resolved = realpath(probe.path, nil) {
+            base = String(cString: resolved)
+            free(resolved)
+        } else {
+            base = probe.resolvingSymlinksInPath().path(percentEncoded: false)
+        }
+        while base.count > 1, base.hasSuffix("/") { base.removeLast() }
+        for component in tail.reversed() {
+            base = base == "/" ? "/" + component : base + "/" + component
+        }
+        let normalized = base.precomposedStringWithCanonicalMapping
+        return caseInsensitive ? normalized.lowercased() : normalized
+    }
+
+    private static func isCaseInsensitiveComparison(source: URL, parent: URL) -> Bool {
+        let ancestor = FileClone.existingAncestor(of: source)
+        let supportsCaseSensitive = (try? ancestor.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames ?? true
+        return !supportsCaseSensitive && FileClone.sameVolume(source, parent)
+    }
+
+    private static func sha256(of url: URL, stop: () -> Bool) throws -> SHA256.Digest {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            if stop() { throw CancellationError() }
+            guard let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize()
     }
 
     /// Renames each item from `from` into `to`. When one fails or `stop` says so, those already renamed go back, last
@@ -264,8 +461,14 @@ public enum FolderMove {
         }
     }
 
-    private static func relativePath(of url: URL, in base: URL) -> String {
-        let path = url.standardizedFileURL.path, root = base.path
+    static func relativePath(of url: URL, in base: URL) -> String {
+        var path = url.standardizedFileURL.path(percentEncoded: false)
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        var root = base.path(percentEncoded: false)
+        while root.count > 1, root.hasSuffix("/") { root.removeLast() }
+        if root == "/" {
+            return path.hasPrefix("/") ? String(path.dropFirst()) : path
+        }
         return path.hasPrefix(root + "/") ? String(path.dropFirst(root.count + 1)) : url.lastPathComponent
     }
 
